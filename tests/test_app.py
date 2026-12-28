@@ -76,6 +76,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(restored.tokens.text(), "0")
         self.assertIn("运行失败", restored.trace.toPlainText())
         restored.trace_turn.setCurrentIndex(0)
+        restored.trace_group.button(2).click()
         self.assertIn("120", restored.trace.toPlainText())
         self.assertNotEqual(restored.elapsed.text(), "—")
         w.strategy.setCurrentText(REACT)

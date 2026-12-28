@@ -58,51 +58,90 @@ def token_chart(trace, text):
     )
 
 
-def timeline(turn):
+def heading(title):
+    return (
+        f"<p style='margin-top:14px;margin-bottom:6px;color:#65718b;font-size:12px'>{escape(title)}</p>"
+    )
+
+
+def overview(turn):
     trace = turn.get("trace")
+    if not trace:
+        return heading("正在启动…" if turn["status"] == "运行中" else "此轮仅保留执行日志")
+    steps = trace["steps"]
+    sections = {}
+    errors = []
+    active = None
+    for step in steps:
+        kind = step["kind"]
+        if step["status"] == "运行中":
+            active = step
+        elif step["status"] not in ("已完成", "已停止"):
+            errors.append(step)
+        if kind == "tool":
+            name = step["name"]
+            section = "本地工具"
+            if name.startswith("MCP · ") and " / " in name:
+                section, _, name = name.partition(" / ")
+        else:
+            section = "执行"
+            name = "模型调用" if kind == "model" else "离线步骤"
+        sections.setdefault(section, {}).setdefault(name, []).append(step)
     parts = []
-    if trace:
-        steps = trace["steps"]
-        for i, step in enumerate(steps, 1):
-            state = step["status"]
-            if state == "运行中":
-                state = turn["status"]
-            color = {
-                "已完成": "#168368",
-                "运行中": "#495ada",
-                "已暂停": "#a96a0d",
-                "正在暂停": "#a96a0d",
-                "已停止": "#687894",
-            }.get(state, "#bd425d")
-            kind = step["kind"]
-            name = {"model": "模型", "tool": "工具", "offline": "离线"}[kind]
-            elapsed = step.get("duration")
+    if active:
+        parts.extend([heading("当前步骤"), f"<b>{escape(active['name'])}</b>"])
+    if errors:
+        parts.append(
+            f"<p style='color:#b33754'>运行失败 · {len(errors)} 步<br>{escape(errors[-1]['name'])}</p>"
+        )
+    for section, groups in sections.items():
+        parts.append(heading(section))
+        for name, items in groups.items():
+            completed = [i["duration"] for i in items if "duration" in i]
+            spent = escape(duration(sum(completed))) if completed else "—"
             parts.append(
-                f"<p style='margin-top:12px;color:#687894;font-size:12px'>"
-                f"{i:02}　{name}　<span style='color:{color}'>● {escape(state)}</span></p>"
-                f"<p style='margin-top:3px;font-weight:600'>{escape(step['name'])}</p>"
+                f'<table width="99%" cellspacing="0" cellpadding="0" style="margin-top:9px"><tr>'
+                f'<td style="font-weight:600;font-size:13px">{escape(name)}</td>'
+                f'<td align="right" style="font-size:13px;color:#4454bd">{len(items)}&nbsp;次</td>'
+                f'</tr></table><p style="margin-top:2px;margin-bottom:10px;color:#697893;font-size:12px">{spent}</p>'
             )
-            if elapsed is not None:
-                pct = max(1, min(100, round(100 * elapsed / max(trace["elapsed"], 0.001))))
-                bar = "#586be3" if kind != "tool" else "#25a590"
-                parts.append(
-                    f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
-                    f'<td width="{pct}%" bgcolor="{bar}" style="font-size:4px">&nbsp;</td>'
-                    + ('<td bgcolor="#edf0f8" style="font-size:4px">&nbsp;</td>' if pct < 100 else "")
-                    + "</tr></table>"
-                )
-                detail = escape(duration(elapsed))
-                if kind == "model":
-                    detail += f"　{step['total']:,} Token" if "total" in step else "　用量未知"
-                parts.append(f"<p style='color:#596986;font-size:12px;margin-top:3px'>{detail}</p>")
-    elif turn.get("status") != "运行中":
-        parts.append("<p style='color:#687894'>此轮未记录耗时与用量</p>")
-    if turn["log"]:
-        parts.append("<p style='font-weight:600;margin-top:18px'>执行日志</p>")
-        for text in turn["log"]:
-            if text:
-                title, _, body = text.partition(chr(10))
-                parts.append(f"<p style='color:#4c5ce0;margin-top:10px'>{escape(title)}</p>")
-                if body:
-                    parts.append(f"<p style='color:#65718b;white-space:pre-wrap'>{escape(body)}</p>")
     return "".join(parts)
+
+
+def timeline(turn):
+    steps = turn.get("trace", {}).get("steps", [])
+    if not steps:
+        return logs(turn)
+    parts = []
+    for i, step in enumerate(steps, 1):
+        status = step["status"]
+        if status == "运行中":
+            status = turn["status"]
+        color = {
+            "已完成": "#14735c",
+            "运行中": "#495ada",
+            "已停止": "#687894",
+            "已暂停": "#a96a0d",
+            "正在暂停": "#a96a0d",
+        }.get(status, "#bd425d")
+        detail = escape(duration(step.get("duration")))
+        if step["kind"] == "model":
+            detail += f" · {step['total']:,} Token" if "total" in step else " · 用量未知"
+        parts.append(
+            f"<p style='margin-top:12px'><span style='color:#75829b'>{i:02}　</span>"
+            f"<b>{escape(step['name'].removeprefix('MCP · '))}</b></p>"
+            f"<p style='font-size:12px;color:#64728c;margin-top:3px'>"
+            f"<span style='color:{color}'>{escape(status)}</span>　{detail}</p>"
+        )
+    return "".join(parts)
+
+
+def logs(turn):
+    parts = []
+    for text in turn["log"]:
+        if text:
+            title, _, body = text.partition(chr(10))
+            parts.append(f"<p style='color:#4c5ce0;margin-top:10px'>{escape(title)}</p>")
+            if body:
+                parts.append(f"<p style='color:#65718b;white-space:pre-wrap'>{escape(body)}</p>")
+    return "".join(parts) or heading("暂无执行日志")

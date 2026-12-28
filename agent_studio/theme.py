@@ -151,6 +151,10 @@ QPushButton#primary:pressed {background:#3042b6;}
 QPushButton#danger {color:#bd425d;border:none;background:#fff2f5;}
 QPushButton#danger:hover {background:#ffdee6;}
 QPushButton:disabled,QPushButton#primary:disabled,QPushButton#danger:disabled {background:#f4f6fa;color:#94a0b6;border:none;}
+QPushButton#traceTab {padding:6px 1px;font-size:13px;color:#63738c;border:1px solid transparent;border-radius:8px;}
+QPushButton#traceTab:hover {background:#f5f7ff;}
+QPushButton#traceTab:checked {background:#e9eeff;color:#394dcc;font-weight:600;}
+QPushButton#traceTab:focus {border-color:#8293f4;}
 QPushButton#nav {background:transparent;color:#c7d2ee;border:1px solid transparent;text-align:left;padding:12px 11px;}
 QPushButton#nav:hover {background:#263453;}
 QPushButton#nav:checked {background:#495cda;color:white;font-weight:600;}

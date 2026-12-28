@@ -10,8 +10,9 @@ from pathlib import Path
 
 import httpx
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QIcon, QTextCharFormat
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFrame,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .chat_view import ChatView
 from .credentials import TYPES, CredentialManager
 from .event_bus import EventBus, EventType
 from .mcp_tools import alias, discover, validate_server
@@ -40,7 +42,7 @@ from .runtime import PLAN, REACT, TOOLS, Runtime, execute
 from .state_machine import RunController, RunEvent, RunState
 from .strategies import STRATEGIES
 from .theme import STYLE, Select, Switch, art, decorate, symbol
-from .trace_view import duration, summary, timeline, token_chart
+from .trace_view import duration, logs, overview, summary, timeline, token_chart
 
 
 def label(text, style="note", wrap=False):
@@ -1031,8 +1033,7 @@ class Window(QWidget):
         empty.addStretch()
         self.messages.addWidget(self.empty)
         self.messages.addWidget(self.welcome)
-        self.chat = QTextBrowser()
-        self.chat.setOpenLinks(False)
+        self.chat = ChatView()
         self.messages.addWidget(self.chat)
         self.history_setup = button("配置模型后继续对话", lambda: self.navigate(3), "primary")
         box.addWidget(self.history_setup, 0, Qt.AlignHCenter)
@@ -1078,6 +1079,18 @@ class Window(QWidget):
         self.trace_refresh.setSingleShot(True)
         self.trace_refresh.setInterval(60)
         self.trace_refresh.timeout.connect(self.show_log)
+        self.trace_tabs = QWidget()
+        tabs = QHBoxLayout(self.trace_tabs)
+        tabs.setContentsMargins(0, 0, 0, 0)
+        tabs.setSpacing(3)
+        self.trace_group = QButtonGroup(self)
+        for i, title in enumerate(("概览", "步骤", "日志")):
+            tab = button(title, self.show_log, "traceTab")
+            tab.setCheckable(True)
+            self.trace_group.addButton(tab, i)
+            tabs.addWidget(tab, 1)
+        self.trace_group.button(0).setChecked(True)
+        column.addWidget(self.trace_tabs)
         self.trace = QTextBrowser()
         column.addWidget(self.trace)
         split.addWidget(right)
@@ -1126,7 +1139,7 @@ class Window(QWidget):
             self.refresh_sessions()
             self.save()
 
-    def render(self):
+    def render(self, keep_position=False):
 
         self.history_empty.setVisible(not self.state["sessions"])
         empty = not self.session and not self.state["agents"]
@@ -1149,22 +1162,12 @@ class Window(QWidget):
             self.messages.setCurrentWidget(self.empty if ready and empty else self.welcome)
             return
         self.messages.setCurrentWidget(self.chat)
-        content = []
-        for t in self.session["turns"]:
-            for who, text, color in [("你", t["query"], "#315ed3"), (t["name"], t["answer"], "#14735c")]:
-                content.append(
-                    f"<p style='margin-top:18px;color:{color};font-weight:600'>{escape(who)}</p>"
-                    f"<p style='margin-top:6px;line-height:150%;white-space:pre-wrap'>{escape(text)}</p>"
-                )
-            if t["status"] not in ("已完成", "运行中"):
-                content.append(
-                    "<p style='color:#ba4c38'>" + escape(t.get("error", t["status"])) + "</p>"
-                )
-        self.chat.setHtml("".join(content))
-        self.chat.verticalScrollBar().setValue(self.chat.verticalScrollBar().maximum())
+        self.chat.display(self.session["turns"], keep_position)
 
     def select_latest(self):
         turns = self.session["turns"] if self.session else []
+        self.trace_page = None
+        self.trace_group.button(0).setChecked(True)
         self.trace_turn.blockSignals(True)
         self.trace_turn.clear()
         self.trace_turn.addItems([f"第 {i + 1} 轮" for i in range(len(turns))])
@@ -1214,17 +1217,22 @@ class Window(QWidget):
         self.breakdown.setText(token_chart(trace, detail))
         self.breakdown.setAccessibleName(detail)
         self.breakdown.setVisible(bool(detail))
+        self.trace_tabs.setVisible(bool(trace))
+        if t and not trace:
+            self.trace.setHtml(logs(t) if t["log"] else overview(t))
+            return
+        mode = self.trace_group.checkedId()
+        page = (index, mode)
+        bar = self.trace.verticalScrollBar()
+        previous = bar.value() if getattr(self, "trace_page", None) == page else 0
+        follow = bar.value() >= bar.maximum() - 8
+        self.trace_page = page
         self.trace.setHtml(
-            timeline(t)
+            (overview, timeline, logs)[mode](t)
             if t
-            else "<p style='color:#687894;line-height:150%'>发送消息后，可在这里查看每一步的耗时、Token 用量和执行状态。</p>"
+            else "<p style='color:#687894;line-height:150%'>发送消息后，可在这里查看任务耗时、Token 用量和工具调用。</p>"
         )
-        if trace and state in ("运行中", "正在暂停", "已暂停"):
-            # Follow the active step, leaving detailed logs below it.
-            cursor = self.trace.document().find("● " + state)
-            if not cursor.isNull():
-                cursor.clearSelection()
-                self.trace.setTextCursor(cursor)
+        bar.setValue(bar.maximum() if mode and follow and state == "运行中" else previous)
 
     def send(self):
         query = self.input.toPlainText().strip()
@@ -1339,14 +1347,7 @@ class Window(QWidget):
             self.render()
         elif kind == EventType.TOKEN:
             t["answer"] += data
-            cursor = self.chat.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            if t["answer"] == data:
-                if cursor.block().text():
-                    cursor.insertBlock()
-                cursor.setCharFormat(QTextCharFormat())
-            cursor.insertText(data)
-            self.chat.verticalScrollBar().setValue(self.chat.verticalScrollBar().maximum())
+            self.chat.stream(t["answer"])
 
     def cancel(self):
         if self.worker:
@@ -1383,7 +1384,7 @@ class Window(QWidget):
                     t["status"] = result
                 t["error"] = result
                 t["log"].append(result)
-            self.render()
+            self.render(keep_position=True)
             self.show_log()
             self.save()
             self.input.setFocus()
