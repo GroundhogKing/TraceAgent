@@ -1,0 +1,31 @@
+# Local credentials and runtime state
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+/data/
+/.traceagent.lock
+*.log
+
+# Python and test artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local development files
+/AGENTS.md
+/.vscode/
+/.idea/
+/offline.png
+/preview.png
+Thumbs.db
+Desktop.ini
+.DS_Store

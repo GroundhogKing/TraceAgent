@@ -1,0 +1,40 @@
+# TraceAgent
+
+**TraceAgent 是一款可以逐步查看智能体执行过程的 Windows 桌面应用。** 在同一个工作台里配置智能体、连接 MCP 工具，按对话轮次查看每一步的状态、耗时和 Token 用量。
+
+Windows 桌面端 · Python 3.11+ · PySide6 · asyncio · OpenAI 兼容接口 · MCP
+
+![离线执行两轮计算，右侧展示规划、工具调用和汇总耗时](docs/images/workbench.png)
+
+## 快速启动
+
+安装 Python 3.11 或更高版本，推荐 3.13。在项目根目录双击 `TraceAgent.cmd`，首次启动会创建虚拟环境并联网安装依赖。也可在 PowerShell 中手动启动。
+
+~~~powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m agent_studio
+~~~
+
+保留 `python main.py` 入口。移动目录前请关闭程序，移动后重新创建虚拟环境。
+
+## 不用 API Key 跑一次任务
+
+1. 在「模型管理」里选择「离线测试」，点击「保存并启用」。
+2. 在「智能体」中新建「数据核算」，选择 Plan-and-Execute，保留计算器授权并保存。首次启动时智能体列表为空。
+3. 回到「对话工作台」，选中该智能体，依次发送 `计算 (128 + 64) × 12` 和 `计算 2304 ÷ 8`。两轮结果应为 2304 和 288。
+4. 在右侧「任务追踪」切换轮次，查看制定计划、执行步骤、调用计算器和汇总的耗时。离线模式模拟模型决策，实际运行本地工具，因此 Token 用量为 0。
+
+## 接入模型与工具
+
+### 如何比较三种执行策略？
+
+在「模型管理」配置支持 Chat Completions 和工具调用的模型，测试连接后保存并启用。用同一个问题分别试验 [ReAct、Plan-and-Execute 和 Reflection](docs/guide.md#执行策略)，在[任务追踪](docs/guide.md#任务追踪)中比较模型调用次数和耗时。服务商未返回 Token 用量时会标明缺失。
+
+### 如何让智能体检索 TraceRAG？
+
+在「工具中心」添加 STDIO 或 Streamable HTTP 服务，发现工具后到「智能体」逐项授权。公网 [TraceRAG](https://github.com/GroundhogKing/TraceRAG) 可使用 HTTPS 端点与 Bearer Token，详见[接入示例](docs/guide.md#接入-tracerag)。
+
+模型密钥、会话记录和 MCP 凭据的保存方式见[模型设置与隐私](docs/guide.md#模型设置与隐私)。请勿公开个人 `.env` 和 `data/`。
+
+[使用指南](docs/guide.md) · [系统架构](docs/guide.md#系统架构) · [模型配置示例](.env.example) · [回归测试](docs/guide.md#回归测试) · [MIT 许可证](LICENSE)
