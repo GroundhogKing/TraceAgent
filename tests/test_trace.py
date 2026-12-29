@@ -5,13 +5,14 @@ from unittest.mock import patch
 
 import httpx
 
+from agent_studio.context import tokens
 from agent_studio.desktop import new_agent
 from agent_studio.event_bus import EventBus, EventType
 from agent_studio.models import ChatModel
 from agent_studio.run_trace import RunTrace, usage_counts
 from agent_studio.runtime import REACT, REFLECTION, Runtime
 from agent_studio.state_machine import RunController, RunState
-from agent_studio.trace_view import summary, timeline
+from agent_studio.trace_view import aggregate, current_context, summary, timeline
 
 CFG = {"code": "custom", "url": "http://localhost/v1", "key": "", "model": "test", "stream": True}
 
@@ -49,6 +50,29 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(trace["steps"]), 3)
         self.assertTrue(all(s["duration"] >= 0 for s in trace["steps"]))
         self.assertNotIn("private", str(snapshots))
+        retained = [
+            {"role": "system", "content": agent["prompt"]},
+            {"role": "user", "content": "private"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        self.assertEqual(current_context(trace)[0], tokens(retained) + tokens([]))
+        self.assertEqual(aggregate([{"trace": trace}])["peak"], 7)
+
+    def test_context_sources(self):
+        trace = {
+            "steps": [{"kind": "model", "input": 9000}, {"kind": "model"}],
+            "context": {"samples": [{"step": 2, "used": 400}]},
+        }
+        self.assertEqual(current_context(trace)[0], 400)
+        trace["steps"][1]["input"] = 450
+        self.assertEqual(current_context(trace)[0], 450)
+        trace["context"]["pending"] = 120
+        self.assertEqual(current_context(trace)[0], 570)
+        trace["context"]["retained"] = 95
+        self.assertEqual(current_context(trace)[0], 95)
+        combined = aggregate([{"trace": trace}])
+        self.assertEqual(combined["peak"], 450)
+        self.assertFalse(combined["estimated"])
 
     async def test_rejected_stream_option(self):
         requests = []
@@ -74,7 +98,10 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
             (ValueError, "运行失败"),
         ]:
             engine = Runtime(new_agent("测试", REACT), CFG, [], EventBus(), controller=RunController())
-            with patch("agent_studio.runtime.ChatModel.ask", side_effect=error), self.assertRaises(error):
+            with (
+                patch("agent_studio.runtime.ChatModel.ask", side_effect=error),
+                self.assertRaises(error),
+            ):
                 await engine.run([], "test")
             self.assertEqual(engine.trace.steps[-1]["status"], status)
             self.assertIn("duration", engine.trace.steps[-1])
@@ -101,4 +128,21 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary(trace, False), ("44", "部分用量 · 已统计 1/2 次"))
         self.assertEqual(usage_counts({"prompt_tokens": 3, "completion_tokens": 4})["total"], 7)
         self.assertEqual(usage_counts({"total_tokens": -1}), {})
-        self.assertIn("旧日志", timeline({"log": ["旧日志"]}))
+        self.assertNotIn("旧日志", timeline({"log": ["旧日志"]}))
+
+    def test_combined_trace(self):
+        samples = [{"step": 1, "used": 100}, {"step": 2, "used": 160}, {"step": 0, "used": 999}]
+        turn = {
+            "trace": {
+                "steps": [{"kind": "model", "total": 300, "status": "已完成"}],
+                "elapsed": 1575,
+                "context": {"samples": samples},
+            }
+        }
+        combined = aggregate([turn, turn, {"offline": True, "trace": {"steps": [], "elapsed": 50}}, {}])
+        self.assertEqual(combined["elapsed"], 3200)
+        self.assertEqual(summary(combined, False)[0], "600")
+        self.assertEqual(combined["by_turn"], [(1, 160, False), (2, 160, False)])
+        self.assertEqual(combined["peak"], 160)
+        self.assertEqual(combined["missing_context"], 1)
+        self.assertEqual(combined["missing_time"], 1)

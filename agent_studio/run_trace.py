@@ -28,6 +28,7 @@ class RunTrace:
     def __init__(self, bus):
         self.bus = bus
         self.steps = []
+        self.context = None
         self.active = None
         self.paused = None
         self.origin = None
@@ -43,6 +44,7 @@ class RunTrace:
                 {
                     "elapsed": self.elapsed(),
                     "steps": self.steps,
+                    **({"context": self.context} if self.context is not None else {}),
                 },
                 ensure_ascii=False,
             ),

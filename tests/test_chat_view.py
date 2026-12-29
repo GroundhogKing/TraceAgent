@@ -3,7 +3,7 @@ import unittest
 from PySide6.QtWidgets import QApplication
 
 from agent_studio.chat_view import ChatView, normalize_bold
-from agent_studio.trace_view import logs, overview, timeline
+from agent_studio.trace_view import overview, timeline
 
 
 class ChatViewTests(unittest.TestCase):
@@ -57,4 +57,3 @@ class ChatViewTests(unittest.TestCase):
         self.assertIn("336 ms", result)
         self.assertNotIn("测试日志", result)
         self.assertEqual(timeline(turn).count("get_chunk"), 8)
-        self.assertIn("测试日志", logs(turn))

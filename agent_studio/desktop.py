@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -34,15 +35,28 @@ from PySide6.QtWidgets import (
 )
 
 from .chat_view import ChatView
+from .context import session_history
 from .credentials import TYPES, CredentialManager
 from .event_bus import EventBus, EventType
 from .mcp_tools import alias, discover, validate_server
 from .models import PRESETS, ChatModel, profiles, validate
 from .runtime import PLAN, REACT, TOOLS, Runtime, execute
 from .state_machine import RunController, RunEvent, RunState
+from .storage import SessionStore
 from .strategies import STRATEGIES
-from .theme import STYLE, Select, Switch, art, decorate, symbol
-from .trace_view import duration, logs, overview, summary, timeline, token_chart
+from .theme import STYLE, ContextMeter, Select, Switch, art, decorate, symbol
+from .trace_view import (
+    aggregate,
+    all_context,
+    all_steps,
+    context_view,
+    current_context,
+    duration,
+    overview,
+    summary,
+    timeline,
+    token_chart,
+)
 
 
 def label(text, style="note", wrap=False):
@@ -89,6 +103,17 @@ def field(box, name, widget):
     return widget
 
 
+def capacity():
+    spin = QSpinBox()
+    spin.setRange(32, 1024)
+    spin.setSuffix(" K")
+    spin.setButtonSymbols(QSpinBox.NoButtons)
+    spin.setAlignment(Qt.AlignCenter)
+    spin.setFixedWidth(112)
+    spin.setSingleStep(32)
+    return spin
+
+
 def ident():
     return uuid.uuid4().hex
 
@@ -99,6 +124,7 @@ def new_agent(name, strategy):
         "name": name,
         "strategy": strategy,
         "limit": 12,
+        "context_k": 256,
         "prompt": "你是可靠的中文助手。根据任务使用可用工具，基于实际结果回答。",
         "tools": list(TOOLS),
     }
@@ -436,12 +462,57 @@ class Composer(QPlainTextEdit):
             super().keyPressEvent(e)
 
 
+class ServiceGrant(QWidget):
+    """Represent exact saved grants with one switch, including legacy subsets."""
+
+    def __init__(self, server, selected):
+        super().__init__()
+        self.keys = [alias(server, tool) for tool in server["tools"]]
+        self.title = "MCP · " + server["name"]
+        self.toggle = Switch("")
+        self.toggle.setFixedWidth(40)
+        self.toggle.setAccessibleName(self.title)
+        self.toggle.setEnabled(server["enabled"])
+        self.caption = label("", "heading", True)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 3, 0, 3)
+        layout.addWidget(self.toggle)
+        layout.addWidget(self.caption, 1)
+        self.toggle.toggled.connect(self.change)
+        self.load(selected)
+
+    def load(self, selected):
+        keys = [key for key in self.keys if key in selected]
+        self.toggle.setChecked(bool(keys))
+        self.show_grants(keys)
+
+    def show_grants(self, keys):
+        # Loading a partial grant must never enable new tools.
+        self.granted = keys
+        partial = 0 < len(keys) < len(self.keys)
+        self.caption.setText(
+            self.title + (f"（部分授权 {len(keys)}/{len(self.keys)}）" if partial else "")
+        )
+        hint = (
+            "已保留原授权，关闭后重新开启可授权当前全部工具。"
+            if partial
+            else "开启后授权该服务当前全部工具。"
+        )
+        self.setToolTip(hint)
+        self.toggle.setAccessibleDescription(hint)
+
+    def change(self, checked):
+        self.show_grants(self.keys if checked else [])
+
+
 class Window(QWidget):
     def __init__(self, root):
         super().__init__()
         self.path = Path(root) / "data" / "workspace.json"
         self.state = json.loads(self.path.read_text("utf8")) if self.path.exists() else initial()
         self.state.setdefault("mcp_servers", [])
+        for profile in self.state["profiles"].values():
+            profile.pop("context_k", None)
         migrate = "demo" in self.state["profiles"] or self.state["active"] == "demo"
         self.state["profiles"].pop("demo", None)
         if self.state["active"] not in PRESETS:
@@ -452,7 +523,9 @@ class Window(QWidget):
             self.state["agents"] = [
                 agent
                 for agent in self.state["agents"]
-                if not any(agent == {**preset, "id": agent["id"]} for preset in defaults)
+                if not any(
+                    {"context_k": 256, **agent} == {**preset, "id": agent["id"]} for preset in defaults
+                )
             ]
             self.state["agent_defaults_removed"] = True
             migrate = True
@@ -583,7 +656,7 @@ class Window(QWidget):
         self.connection_note.setText(
             "离线测试使用本地规则模拟决策，不联网，无需 API Key。可测试计算、时间、文本统计和工具授权，不支持自由问答。"
             if offline
-            else "模型会接收当前问题、提示词、工具结果及本会话最近三轮成功对话。切换地址后请确认接收方可信。"
+            else "模型会接收当前问题、提示词、工具结果及会话历史、摘要及接续资料。切换地址后请确认接收方可信。"
         )
         self.model.setText(cfg["model"])
         self.url.setText(cfg["url"])
@@ -696,9 +769,20 @@ class Window(QWidget):
             button("+", self.limit.stepUp),
             None,
         )
+        self.context_window = capacity()
+        self.context_window.setToolTip("32–1024 K，默认 256 K。请按所用模型支持的容量设置。")
+        row(
+            box,
+            label("上下文容量（32 K – 1 M）"),
+            None,
+            button("−", self.context_window.stepDown),
+            self.context_window,
+            button("+", self.context_window.stepUp),
+        )
         box.addWidget(label("授权工具  ·  同时受工具中心的全局开关约束"))
         self.permissions = {k: Switch(v[0]) for k, v in TOOLS.items()}
         row(box, *self.permissions.values(), None)
+        self.service_grants = {}
         self.external_options = QVBoxLayout()
         box.addLayout(self.external_options)
         self.remove_agent = button("删除", self.delete_agent, "danger")
@@ -736,8 +820,11 @@ class Window(QWidget):
         self.explain()
         self.prompt.setPlainText(a["prompt"])
         self.limit.setValue(a["limit"])
+        self.context_window.setValue(a.get("context_k", 256))
         for k, w in self.permissions.items():
             w.setChecked(k in a["tools"])
+        for grant in self.service_grants.values():
+            grant.load(a["tools"])
         self.remove_agent.setEnabled(i >= 0)
         self.notice.clear()
 
@@ -755,8 +842,10 @@ class Window(QWidget):
             name=name,
             strategy=self.strategy.currentText(),
             limit=self.limit.value(),
+            context_k=self.context_window.value(),
             prompt=self.prompt.toPlainText(),
-            tools=[k for k, w in self.permissions.items() if w.isChecked()],
+            tools=[k for k, w in self.permissions.items() if w.isChecked()]
+            + [key for grant in self.service_grants.values() for key in grant.granted],
         )
         self.refresh_agents(i)
         if self.save():
@@ -876,8 +965,8 @@ class Window(QWidget):
             layout.addWidget(card)
 
     def rebuild_servers(self):
-        selected = {k for k, w in self.permissions.items() if w.isChecked()}
-        self.permissions = {k: w for k, w in self.permissions.items() if k in TOOLS}
+        selected = {key for grant in self.service_grants.values() for key in grant.granted}
+        self.service_grants.clear()
         for layout in (self.external_options, self.server_list):
             while layout.count():
                 stale = layout.takeAt(0).widget()
@@ -912,24 +1001,19 @@ class Window(QWidget):
                 if auth and key not in self.credentials.secrets:
                     title_ += " · 需补充密钥"
                 box.addWidget(label("认证 · " + title_, wrap=True))
-            names = "、".join(t["name"] for t in server["tools"])
-            box.addWidget(label(f"{len(server['tools'])} 个工具  " + names, wrap=True))
+            count = label(f"{len(server['tools'])} 个工具")
+            count.setToolTip("<p>" + escape("、".join(t["name"] for t in server["tools"])) + "</p>")
+            box.addWidget(count)
             self.server_list.addWidget(item)
             if server["tools"]:
-                self.external_options.addWidget(label("MCP · " + server["name"], "heading", True))
-            for tool in server["tools"]:
-                key = alias(server, tool)
-                toggle = Switch(tool["name"])
-                toggle.setToolTip("<p>" + escape(tool["description"]) + "</p>")
-                toggle.setChecked(key in selected)
-                toggle.setEnabled(server["enabled"])
-                self.permissions[key] = toggle
-                self.external_options.addWidget(toggle)
+                grant = ServiceGrant(server, selected)
+                self.service_grants[server["id"]] = grant
+                self.external_options.addWidget(grant)
 
     def toggle_server(self, server, on):
         server["enabled"] = on
-        for tool in server["tools"]:
-            self.permissions[alias(server, tool)].setEnabled(on)
+        if grant := self.service_grants.get(server["id"]):
+            grant.toggle.setEnabled(on)
         self.save()
 
     def edit_server(self, old):
@@ -983,6 +1067,12 @@ class Window(QWidget):
         left.setMinimumWidth(155)
         side.setContentsMargins(12, 16, 12, 16)
         side.addWidget(decorate(button(" 新建对话", self.new_chat, "primary"), "add", "white"))
+        self.default_workspace = self.path.parent.parent / "workspace"
+        self.workspace = ""
+        self.pick = button("指定工作区", self.pick_workspace)
+        self.reset_workspace = button("恢复默认目录", lambda: self.set_workspace(""))
+        side.addWidget(self.pick)
+        side.addWidget(self.reset_workspace)
         side.addWidget(label("历史会话"))
         self.history = QListWidget()
         self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -999,11 +1089,15 @@ class Window(QWidget):
         center, box = panel()
         center.setMinimumWidth(350)
         self.selector = Select()
-        self.selector.setMinimumWidth(165)
+        self.selector.setMaximumWidth(165)
         self.selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.mode = label("", "pill")
         self.mode.setFixedHeight(29)
-        row(box, symbol("bot", 22), self.selector, None, self.mode)
+        self.context_meter = ContextMeter()
+        header = row(box, symbol("bot", 22), self.selector, self.context_meter, self.mode)
+        header.setStretch(1, 5)
+        header.setStretch(2, 4)
+        header.setAlignment(self.mode, Qt.AlignRight | Qt.AlignVCenter)
         self.detail = label("")
         self.detail.setContentsMargins(32, 0, 0, 0)
         box.addWidget(self.detail)
@@ -1037,6 +1131,8 @@ class Window(QWidget):
         self.messages.addWidget(self.chat)
         self.history_setup = button("配置模型后继续对话", lambda: self.navigate(3), "primary")
         box.addWidget(self.history_setup, 0, Qt.AlignHCenter)
+        self.resume_button = button("继续任务", self.continue_task)
+        box.addWidget(self.resume_button, 0, Qt.AlignRight)
         composer, write = panel("composer")
         write.setContentsMargins(12, 9, 10, 10)
         write.setSpacing(4)
@@ -1061,12 +1157,16 @@ class Window(QWidget):
         self.status = label("等待任务", "status")
         self.trace_turn = Select()
         self.trace_turn.setAccessibleName("查看任务轮次")
-        self.trace_turn.currentIndexChanged.connect(self.show_log)
+        self.trace_turn.currentIndexChanged.connect(self.show_trace)
         column.addWidget(self.trace_turn)
         column.addWidget(self.status)
         self.elapsed = label("—", "metric")
         self.tokens = label("—", "metric")
         row(column, label("耗时"), None, self.elapsed)
+        self.total_context = label("", "metric")
+        self.total_context_label = label("峰值上下文")
+        row(column, self.total_context_label, None, self.total_context)
+        self.total_context_label.setToolTip("各轮主请求中最大的输入 Token 数，≈ 表示本地估算。")
         row(column, label("Token"), None, self.tokens)
         self.breakdown = label("", wrap=True)
         self.breakdown.setTextFormat(Qt.RichText)
@@ -1078,19 +1178,24 @@ class Window(QWidget):
         self.trace_refresh = QTimer(self)
         self.trace_refresh.setSingleShot(True)
         self.trace_refresh.setInterval(60)
-        self.trace_refresh.timeout.connect(self.show_log)
+        self.trace_refresh.timeout.connect(self.show_trace)
         self.trace_tabs = QWidget()
         tabs = QHBoxLayout(self.trace_tabs)
         tabs.setContentsMargins(0, 0, 0, 0)
         tabs.setSpacing(3)
         self.trace_group = QButtonGroup(self)
-        for i, title in enumerate(("概览", "步骤", "日志")):
-            tab = button(title, self.show_log, "traceTab")
+        for i, title in enumerate(("概览", "步骤", "上下文")):
+            tab = button(title, self.show_trace, "traceTab")
             tab.setCheckable(True)
             self.trace_group.addButton(tab, i)
             tabs.addWidget(tab, 1)
         self.trace_group.button(0).setChecked(True)
         column.addWidget(self.trace_tabs)
+        self.context_step = Select()
+        self.context_step.setAccessibleName("上下文请求快照")
+        self.context_step.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.context_step.currentIndexChanged.connect(self.show_trace)
+        column.addWidget(self.context_step)
         self.trace = QTextBrowser()
         column.addWidget(self.trace)
         split.addWidget(right)
@@ -1100,7 +1205,13 @@ class Window(QWidget):
 
     def describe(self):
         i = self.selector.currentIndex()
-        self.detail.setText(self.state["agents"][i]["strategy"] if i >= 0 else "智能体已删除 · 只读")
+        strategy = self.state["agents"][i]["strategy"] if i >= 0 else "智能体已删除 · 只读"
+        path = getattr(self, "workspace", "")
+        title = (Path(path).name or path) if path else "默认工作区"
+        self.detail.setText(
+            strategy + ("  ·  " + (title[:10] + "…" if len(title) > 10 else title) if path else "")
+        )
+        self.detail.setToolTip(str(path or self.default_workspace))
 
     def refresh_sessions(self):
         self.history.blockSignals(True)
@@ -1111,6 +1222,54 @@ class Window(QWidget):
             self.history.addItem(item)
         self.history.blockSignals(False)
         self.new_chat()
+
+    def pick_workspace(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "选择会话工作区", self.workspace or str(self.default_workspace.parent)
+        )
+        if path:
+            self.set_workspace(path)
+
+    def set_workspace(self, path):
+        if self.worker:
+            return
+        if self.session and path != self.workspace:
+            previous = self.session.copy()
+            self.session["workspace"] = path
+            self.session.pop("summary", None)
+            if not self.save():
+                self.session.clear()
+                self.session.update(previous)
+                return
+        self.workspace = path
+        self.update_workspace()
+
+    def update_workspace(self):
+        self.pick.setText("更改工作区" if self.workspace else "指定工作区")
+        self.pick.setToolTip(str(self.workspace or self.default_workspace))
+        self.reset_workspace.setVisible(bool(self.workspace))
+        self.describe()
+
+    def continue_task(self):
+        if self.worker or not self.session:
+            return
+        t = self.pending_task()
+        if not t:
+            return
+        if t.get("workspace", "") != self.workspace:
+            QMessageBox.information(
+                self,
+                "继续任务",
+                "请先切换回检查点所在工作区：\n" + str(t.get("workspace") or self.default_workspace),
+            )
+            return
+        self.send(resume=t["checkpoint"])
+
+    def pending_task(self):
+        if self.session:
+            for t in reversed(self.session["turns"]):
+                if t.get("checkpoint") and not t.get("continued"):
+                    return t
 
     def new_chat(self):
         self.history.setCurrentRow(-1)
@@ -1124,7 +1283,8 @@ class Window(QWidget):
             self.selector.setCurrentIndex(self.selector.findData(self.session["agent"]))
         elif self.selector.currentIndex() < 0:
             self.selector.setCurrentIndex(0)
-        self.describe()
+        self.workspace = self.session.get("workspace", "") if self.session else ""
+        self.update_workspace()
         self.remove_chat.setEnabled(index >= 0)
         self.input.clear()
         self.render()
@@ -1133,13 +1293,35 @@ class Window(QWidget):
     def delete_chat(self):
         if (
             self.session
-            and QMessageBox.question(self, "删除对话", "确认删除这段对话和执行记录？") == QMessageBox.Yes
+            and QMessageBox.question(
+                self, "删除对话", "确认删除这段对话和执行记录？工作区中的本地文件将保留。"
+            )
+            == QMessageBox.Yes
         ):
             self.state["sessions"].pop(self.history.currentRow())
             self.refresh_sessions()
             self.save()
 
+    def update_context_meter(self):
+        turns = self.session["turns"] if self.session else []
+        online = self.active_model and self.active_model["code"] != "offline"
+        if online and self.selector.currentIndex() >= 0:
+            for turn in reversed(turns):
+                if turn.get("offline"):
+                    continue
+                ctx = (turn.get("trace") or {}).get("context")
+                if ctx and ("retained" in ctx or ctx.get("samples")):
+                    self.selector.setMinimumWidth(108)
+                    used, source = current_context(turn["trace"])
+                    self.context_meter.display(used, ctx["limit"], source)
+                    return
+                if turn["status"] == "已完成":
+                    break
+        self.context_meter.hide()
+        self.selector.setMinimumWidth(165)
+
     def render(self, keep_position=False):
+        self.update_context_meter()
 
         self.history_empty.setVisible(not self.state["sessions"])
         empty = not self.session and not self.state["agents"]
@@ -1149,6 +1331,14 @@ class Window(QWidget):
         self.detail.setVisible(not empty)
         ready = self.active_model is not None
         can_send = ready and self.selector.currentIndex() >= 0
+        self.resume_button.setVisible(
+            bool(
+                can_send
+                and not self.worker
+                and self.active_model["code"] != "offline"
+                and self.pending_task()
+            )
+        )
         self.input.setEnabled(can_send)
         self.submit.setEnabled(can_send)
         self.input.parentWidget().setVisible(can_send)
@@ -1171,37 +1361,47 @@ class Window(QWidget):
         self.trace_turn.blockSignals(True)
         self.trace_turn.clear()
         self.trace_turn.addItems([f"第 {i + 1} 轮" for i in range(len(turns))])
+        if len(turns) > 1:
+            self.trace_turn.addItem("全部轮次")
         self.trace_turn.setCurrentIndex(len(turns) - 1)
         self.trace_turn.setVisible(len(turns) > 1)
         self.trace_turn.blockSignals(False)
-        self.show_log()
+        self.show_trace()
 
     def tick(self):
         if self.anchor:
             ms, start = self.anchor
-            if self.trace_turn.currentIndex() == self.trace_turn.count() - 1:
-                self.elapsed.setText(f"{ms / 1000 + time.monotonic() - start:.1f} s")
+            if self.session and self.trace_turn.currentIndex() >= len(self.session["turns"]) - 1:
+                self.elapsed.setText(duration(self.prior_ms + ms + (time.monotonic() - start) * 1000))
 
     def queue_trace_refresh(self):
         if (
-            self.trace_turn.currentIndex() == self.trace_turn.count() - 1
+            self.session
+            and self.trace_turn.currentIndex() >= len(self.session["turns"]) - 1
             and not self.trace_refresh.isActive()
         ):
             self.trace_refresh.start()
 
-    def show_log(self):
+    def show_trace(self):
         self.trace_refresh.stop()
         index = self.trace_turn.currentIndex()
-        t = self.session["turns"][index] if index >= 0 else None
+        turns = self.session["turns"] if self.session else []
+        combined = bool(turns) and index == len(turns)
+        t = turns[-1] if combined else turns[index] if index >= 0 else None
         state = t["status"] if t else ""
-        tone = {
-            "已完成": "done",
-            "运行中": "running",
-            "正在暂停": "paused",
-            "已暂停": "paused",
-            "已停止": "idle",
-            "": "idle",
-        }.get(state, "error")
+        tone = (
+            "idle"
+            if combined
+            else {
+                "已完成": "done",
+                "运行中": "running",
+                "待接续": "paused",
+                "正在暂停": "paused",
+                "已暂停": "paused",
+                "已停止": "idle",
+                "": "idle",
+            }.get(state, "error")
+        )
         if self.status.property("tone") != tone:
             self.status.setProperty("tone", tone)
             self.status.style().unpolish(self.status)
@@ -1210,32 +1410,89 @@ class Window(QWidget):
         self.status.setText(
             (state if state in {item.value for item in RunState} else "运行失败") if t else "等待任务"
         )
-        trace = t.get("trace") if t else None
+        trace = aggregate(turns) if combined else t.get("trace") if t else None
+        self.prior_ms = 0
+        missing = []
+        for widget in (self.total_context_label, self.total_context):
+            widget.setVisible(combined)
         self.elapsed.setText(duration(trace["elapsed"] if trace else None))
-        total, detail = summary(trace, t and t.get("offline"))
+        total, detail = summary(
+            trace, all(x.get("offline") for x in turns) if combined else t and t.get("offline")
+        )
+        if combined:
+            self.prior_ms = (trace["elapsed"] or 0) - (t.get("trace") or {}).get("elapsed", 0)
+            self.status.setText(
+                f"共 {len(turns)} 轮 · 完成 {sum(x['status'] == '已完成' for x in turns)} 轮"
+            )
+            prefix = "≈ " if trace["estimated"] else ""
+            self.total_context.setText(
+                f"{prefix}{trace['peak']:,}" if trace["peak"] is not None else "—"
+            )
+            missing = [
+                title
+                for title, key in (
+                    ("耗时", "missing_time"),
+                    ("用量", "missing_usage"),
+                    ("上下文", "missing_context"),
+                )
+                if trace[key]
+            ]
+            if missing:
+                detail = (
+                    "部分轮次缺少"
+                    + "、".join(missing)
+                    + (" · " + detail if "部分用量" in detail else "")
+                )
         self.tokens.setText(total)
-        self.breakdown.setText(token_chart(trace, detail))
+        self.breakdown.setText(detail if combined and missing else token_chart(trace, detail))
         self.breakdown.setAccessibleName(detail)
         self.breakdown.setVisible(bool(detail))
         self.trace_tabs.setVisible(bool(trace))
-        if t and not trace:
-            self.trace.setHtml(logs(t) if t["log"] else overview(t))
-            return
         mode = self.trace_group.checkedId()
-        page = (index, mode)
+        samples = ((trace or {}).get("context") or {}).get("samples", [])
+        if index != getattr(self, "context_turn", None) or self.trace_page is None:
+            self.context_turn = index
+            self.context_step.blockSignals(True)
+            self.context_step.clear()
+            self.context_step.addItem("最新请求", -1)
+            self.context_step.blockSignals(False)
+        if mode == 2 and samples:
+            for n in range(self.context_step.count() - 1, len(samples)):
+                step = samples[n]["step"]
+                self.context_step.addItem(
+                    f"请求 {n + 1} · 步骤 {step}" if step else f"请求 {n + 1} · 未发送", n
+                )
+        self.context_step.setVisible(mode == 2 and len(samples) > 1 and not t.get("offline"))
+        if t and not trace:
+            self.trace.setHtml(overview(t))
+            return
+        selected = self.context_step.currentData() if mode == 2 else None
+        page = (index, mode, selected)
         bar = self.trace.verticalScrollBar()
         previous = bar.value() if getattr(self, "trace_page", None) == page else 0
         follow = bar.value() >= bar.maximum() - 8
         self.trace_page = page
-        self.trace.setHtml(
-            (overview, timeline, logs)[mode](t)
-            if t
-            else "<p style='color:#687894;line-height:150%'>发送消息后，可在这里查看任务耗时、Token 用量和工具调用。</p>"
-        )
-        bar.setValue(bar.maximum() if mode and follow and state == "运行中" else previous)
+        if combined:
+            html = (
+                overview({"trace": trace})
+                if mode == 0
+                else all_steps(turns)
+                if mode == 1
+                else all_context(trace)
+            )
+        elif t:
+            html = context_view(t, selected) if mode == 2 else (overview, timeline)[mode](t)
+        else:
+            html = "<p style='color:#687894;line-height:150%'>发送消息后，可在这里查看任务耗时、Token 用量和工具调用。</p>"
+        self.trace.setHtml(html)
+        bar.setValue(bar.maximum() if mode == 1 and follow and state == "运行中" else previous)
 
-    def send(self):
-        query = self.input.toPlainText().strip()
+    def send(self, *, resume=None):
+        query = (
+            "继续上次未完成的任务，根据交接记录核实进度，避免重复执行已完成的操作。"
+            if resume
+            else self.input.toPlainText().strip()
+        )
         i = self.selector.currentIndex()
         if self.worker or not query or i < 0:
             return
@@ -1245,7 +1502,12 @@ class Window(QWidget):
             return
         cfg = self.active_model.copy()
         if not self.session:
-            self.session = {"agent": agent["id"], "title": query.replace("\n", " ")[:42], "turns": []}
+            self.session = {
+                "workspace": self.workspace,
+                "agent": agent["id"],
+                "title": query.replace("\n", " ")[:42],
+                "turns": [],
+            }
             self.state["sessions"].insert(0, self.session)
             self.history.blockSignals(True)
             item = QListWidgetItem(self.session["title"])
@@ -1256,16 +1518,16 @@ class Window(QWidget):
             self.selector.setEnabled(False)
             self.remove_chat.setEnabled(True)
         turns = self.session["turns"]
-        context = []
         offline = cfg["code"] == "offline"
-        for t in [t for t in turns if t["status"] == "已完成" and t.get("offline", False) == offline][
-            -3:
-        ]:
-            context.extend(
-                [{"role": "user", "content": t["query"]}, {"role": "assistant", "content": t["answer"]}]
-            )
+        session_id = self.session.setdefault("id", ident())
+        task_id = ident()
+        workspace = self.workspace
+        previous_summary = self.session.get("summary")
+        context, interrupted = session_history(turns, offline)
         turns.append(
             {
+                "id": task_id,
+                "parent": resume["task"] if resume else None,
                 "query": query,
                 "offline": offline,
                 "answer": "",
@@ -1274,8 +1536,10 @@ class Window(QWidget):
                 "log": [],
             }
         )
-        self.input.clear()
+        if not resume:
+            self.input.clear()
         self.render()
+        self.resume_button.hide()
         self.select_latest()
 
         servers = copy.deepcopy(self.state["mcp_servers"])
@@ -1285,7 +1549,27 @@ class Window(QWidget):
             engine = Runtime(
                 agent, cfg, self.state["enabled"], bus, servers, controller, self.credentials
             )
-            return await engine.run(context, query)
+            if offline:
+                return await engine.run(context, query)
+            root = Path(workspace) if workspace else self.default_workspace
+            if not workspace:
+                try:
+                    root.mkdir(exist_ok=True)
+                except OSError as exc:
+                    raise ValueError("无法创建默认工作区。") from exc
+            if not root.is_dir():
+                raise ValueError("会话工作区不可用，请重新指定目录。")
+            store = SessionStore(
+                root, session_id, task_id, [cfg.get("key"), *self.credentials.secrets.values()]
+            )
+            return await engine.run(
+                context,
+                query,
+                store=store,
+                summary=previous_summary,
+                resume=resume,
+                interrupted=interrupted,
+            )
 
         self.start(job, False)
 
@@ -1323,8 +1607,14 @@ class Window(QWidget):
 
     def receive(self, kind, data):
         t = self.session["turns"][-1]
-        if kind == EventType.TRACE:
+        if kind == EventType.SUMMARY:
+            self.session["summary"] = json.loads(data)
+        elif kind == EventType.CHECKPOINT:
+            t["checkpoint"] = json.loads(data)
+            t["workspace"] = self.workspace
+        elif kind == EventType.TRACE:
             trace = t["trace"] = json.loads(data)
+            self.update_context_meter()
             self.anchor = (trace["elapsed"], time.monotonic())
             self.queue_trace_refresh()
         elif kind == EventType.STATE:
@@ -1338,7 +1628,7 @@ class Window(QWidget):
                 self.clock.start()
             else:
                 self.clock.stop()
-            self.show_log()
+            self.show_trace()
         elif kind in (EventType.LOG, EventType.TOOL_COMPLETED):
             t["log"].append(data)
             self.queue_trace_refresh()
@@ -1378,14 +1668,18 @@ class Window(QWidget):
             self.anchor = None
             t = self.session["turns"][-1]
             if status == "ok":
-                t.update(answer=result, status="已完成")
+                t.update(answer=result, status="待接续" if t.get("checkpoint") else "已完成")
+                if t.get("parent"):
+                    for old in self.session["turns"]:
+                        if old.get("id") == t["parent"]:
+                            old["continued"] = t["id"]
             else:
                 if t["status"] not in ("已停止", "已超时", "运行失败"):
                     t["status"] = result
                 t["error"] = result
                 t["log"].append(result)
             self.render(keep_position=True)
-            self.show_log()
+            self.show_trace()
             self.save()
             self.input.setFocus()
         if self.closing:

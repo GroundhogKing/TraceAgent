@@ -132,7 +132,7 @@ class ChatView(QTextBrowser):
                     self.start = cursor.position()
                     if text:
                         insert_answer(cursor, text)
-            if turn["status"] not in ("已完成", "运行中", "正在暂停", "已暂停"):
+            if turn["status"] not in ("已完成", "待接续", "运行中", "正在暂停", "已暂停"):
                 cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
                 error = QTextCharFormat()
                 error.setForeground(QColor("#ba4c38"))

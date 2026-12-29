@@ -36,7 +36,9 @@ class PlanExecuteStrategy(Strategy):
             f"针对以上任务制定 1 至 {count} 个可执行步骤。可用工具：{runtime.allowed}。"
             '只输出 JSON 字符串数组，如 ["收集数据","核算结果"]。'
         )
-        response = await runtime.ask(model, messages + [{"role": "user", "content": instruction}])
+        response = await runtime.ask(
+            model, messages + [{"role": "user", "content": instruction}], reserve=count + 1
+        )
         await runtime.controller.checkpoint()
         try:
             steps = json.loads(re.sub(r"^" + r"```(?:json)?\s*|```$", "", response["content"].strip()))
@@ -49,11 +51,13 @@ class PlanExecuteStrategy(Strategy):
         except (ValueError, AttributeError, KeyError):
             raise ValueError("模型未生成有效计划，请重试或切换到 ReAct。")
         runtime.bus.publish(EventType.LOG, "计划\n" + "\n".join(steps))
+        runtime.ctx.plan = steps
         for i, task in enumerate(steps, 1):
+            runtime.ctx.current = i
             await runtime.controller.checkpoint()
             runtime.bus.publish(EventType.LOG, f"{i} / {len(steps)}  {task}")
             messages.append({"role": "user", "content": "仅执行这一步并返回结果：" + task})
-            await runtime.loop(model, messages, False)
+            await runtime.loop(model, messages, False, reserve=len(steps) - i + 1)
         messages.append({"role": "user", "content": "根据以上步骤结果，直接回答最初的问题。"})
 
         return await runtime.loop(model, messages, True)

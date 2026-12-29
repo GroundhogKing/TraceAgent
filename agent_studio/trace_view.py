@@ -67,7 +67,7 @@ def heading(title):
 def overview(turn):
     trace = turn.get("trace")
     if not trace:
-        return heading("正在启动…" if turn["status"] == "运行中" else "此轮仅保留执行日志")
+        return heading("正在启动…" if turn["status"] == "运行中" else "此轮没有追踪数据")
     steps = trace["steps"]
     sections = {}
     errors = []
@@ -111,7 +111,7 @@ def overview(turn):
 def timeline(turn):
     steps = turn.get("trace", {}).get("steps", [])
     if not steps:
-        return logs(turn)
+        return heading("暂无执行步骤")
     parts = []
     for i, step in enumerate(steps, 1):
         status = step["status"]
@@ -136,12 +136,156 @@ def timeline(turn):
     return "".join(parts)
 
 
-def logs(turn):
-    parts = []
-    for text in turn["log"]:
-        if text:
-            title, _, body = text.partition(chr(10))
-            parts.append(f"<p style='color:#4c5ce0;margin-top:10px'>{escape(title)}</p>")
-            if body:
-                parts.append(f"<p style='color:#65718b;white-space:pre-wrap'>{escape(body)}</p>")
-    return "".join(parts) or heading("暂无执行日志")
+BLOCKS = {
+    "other": ("其他", "#8996af"),
+    "system": ("系统提示", "#6876da"),
+    "tools": ("工具定义", "#9480cd"),
+    "summary": ("历史摘要", "#269785"),
+    "history": ("近期对话", "#3d92be"),
+    "handoff": ("任务交接", "#96724d"),
+    "query": ("当前问题", "#4054cd"),
+    "work": ("执行记录", "#bc689b"),
+    "results": ("工具结果", "#d68b34"),
+}
+
+
+def segments(widths):
+    cells = "".join(
+        f'<td width="{n}%" bgcolor="{c}" style="font-size:6px">&nbsp;</td>' for n, c in widths if n
+    )
+    return f'<table width="99%" cellpadding="0" cellspacing="0"><tr>{cells}</tr></table>'
+
+
+def meter(ratio, color):
+    pct = max(0, min(100, round(ratio * 100)))
+    return segments([(pct, color), (100 - pct, "#ebeff7")])
+
+
+def composition(blocks, total):
+    widths = []
+    used = previous = 0
+    for key, count in blocks:
+        used += count
+        edge = round(100 * used / total)
+        widths.append((edge - previous, BLOCKS[key][1]))
+        previous = edge
+    return segments(widths)
+
+
+def metric(label, value, color="#354367"):
+    return (
+        f'<table width="99%" cellspacing="0" cellpadding="0" style="margin-top:5px">'
+        f'<tr><td style="font-size:13px;color:#566581">{label}</td>'
+        f'<td align="right" style="font-size:13px;font-weight:600;color:{color}">{value}</td></tr></table>'
+    )
+
+
+def request_input(trace, sample):
+    """Match a main request to its step, skipping unrelated summary calls."""
+    step = sample["step"]
+    steps = trace.get("steps", [])
+    if 0 < step <= len(steps):
+        model = steps[step - 1]
+        if model["kind"] == "model" and "input" in model:
+            return model["input"], True
+    return sample["used"], False
+
+
+def current_context(trace):
+    ctx = trace["context"]
+    if "retained" in ctx:
+        return ctx["retained"], "会话保留内容 · 本地估算"
+    used, actual = request_input(trace, ctx["samples"][-1])
+    if ctx.get("pending"):
+        source = "接口输入 + 新增内容估算" if actual else "含工具调用 · 本地估算"
+        return used + ctx["pending"], source
+    return used, "主请求 · 接口返回" if actual else "主请求 · 本地估算"
+
+
+def context_view(turn, index=-1):
+    if turn.get("offline"):
+        return heading("离线测试不使用模型上下文。")
+    data = (turn.get("trace") or {}).get("context")
+    if not data:
+        return heading("此轮未记录上下文数据。")
+    if not data["samples"]:
+        return heading("等待模型请求…" if turn["status"] == "运行中" else "暂无请求快照")
+    item = data["samples"][index]
+    used, actual = request_input(turn["trace"], item)
+    source = "接口返回" if actual else "估算"
+    limit = data["limit"]
+    ratio = used / limit
+    color = "#b64846" if ratio > 1 else "#ad640c" if ratio > 0.8 else "#495bda"
+    parts = [
+        metric("窗口占用", f"{ratio:.1%}", color),
+        f'<p style="margin-top:4px;margin-bottom:6px;font-size:13px;color:{color}">{used:,} / {limit:,}（{source}）</p>',
+        meter(ratio, color),
+    ]
+    if not item["step"]:
+        parts.append(heading("超出容量，未发送"))
+    if item["before"] > item["used"]:
+        parts.append(metric("本次压缩（估算）", f"−{item['before'] - item['used']:,}"))
+    # Keep the three largest contributions visible and combine the rest.
+    blocks = sorted(item["parts"].items(), key=lambda x: -x[1])
+    if len(blocks) > 4:
+        blocks = blocks[:3] + [("other", sum(n for _, n in blocks[3:]))]
+    parts.extend([heading("主要构成 · 估算 Token"), composition(blocks, item["used"])])
+    for key, count in blocks:
+        title, tint = BLOCKS[key]
+        parts.append(metric(f'<span style="color:{tint}">●</span> {title}', f"{count:,}"))
+    if data.get("checkpoint"):
+        parts.append(heading("已保存任务检查点"))
+    return "".join(parts)
+
+
+def aggregate(turns):
+    """Sum time and usage, but compare main-request inputs by peak."""
+    traces = [t["trace"] for t in turns if t.get("trace")]
+    durations = [t["elapsed"] for t in traces if t.get("elapsed") is not None]
+    samples = []
+    missing = 0
+    by_turn = []
+    for n, turn in enumerate(turns, 1):
+        if turn.get("offline"):
+            continue
+        trace = turn.get("trace") or {}
+        ctx = trace.get("context")
+        if ctx is None:
+            missing += 1
+        else:
+            counts = [request_input(trace, s) for s in ctx["samples"] if s["step"]]
+            if counts:
+                by_turn.append((n, *max(counts)))
+                samples.extend(counts)
+    peak, actual = max(samples, default=(None, False))
+    return {
+        "elapsed": sum(durations) if durations else None,
+        "steps": [step for t in traces for step in t["steps"]],
+        "missing_time": len(turns) - len(durations),
+        "missing_context": missing,
+        "missing_usage": sum(not t.get("trace") and not t.get("offline") for t in turns),
+        "peak": peak,
+        "estimated": not actual,
+        "requests": len(samples),
+        "by_turn": by_turn,
+    }
+
+
+def all_context(trace):
+    if not trace["requests"]:
+        return heading("暂无在线请求快照")
+    parts = [
+        metric("主请求", f"{trace['requests']} 次"),
+        heading(
+            "各轮峰值 · Token" + ("（≈ 为估算）" if any(not a for _, _, a in trace["by_turn"]) else "")
+        ),
+    ]
+    for n, value, actual in trace["by_turn"]:
+        prefix = "" if actual else "≈ "
+        parts.append(metric(f"第 {n} 轮", f"{prefix}{value:,}"))
+        parts.append(meter(value / max(1, trace["peak"]), "#697be3"))
+    return "".join(parts)
+
+
+def all_steps(turns):
+    return "".join(heading(f"第 {i} 轮") + timeline(t) for i, t in enumerate(turns, 1))

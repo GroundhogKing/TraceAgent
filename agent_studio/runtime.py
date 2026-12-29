@@ -8,6 +8,7 @@ from datetime import datetime
 
 import httpx
 
+from .context import READ_SCHEMA, READER, Context, tokens
 from .event_bus import EventType, as_bus
 from .mcp_tools import ToolSessions
 from .models import ChatModel
@@ -91,6 +92,10 @@ def execute(name, args, allowed):
     return fn(**args) if not param else fn(args[param])
 
 
+class BudgetStop(Exception):
+    pass
+
+
 class Runtime:
     def __init__(self, agent, cfg, enabled, emit, servers=(), controller=None, credentials=None):
         self.controller = controller or RunController()
@@ -110,19 +115,59 @@ class Runtime:
         if self.remaining <= 0:
             raise ValueError("已达到模型调用上限，可在智能体管理中提高上限。")
         self.remaining -= 1
+        if self.cfg["code"] != "offline":
+            self.label = label
+            return
         self.bus.publish(EventType.LOG, label)
-        offline = self.cfg["code"] == "offline"
-        self.trace.begin("offline" if offline else "model", label.splitlines()[0])
+        self.trace.begin("offline", label.splitlines()[0])
 
-    async def ask(self, model, *args):
+    async def request_summary(self, messages):
+        self.remaining -= 1
         try:
-            msg = await model.ask(*args)
+            return await self.request(self.model, "结构化摘要", messages, None, None, True)
+        except httpx.HTTPError as exc:
+            raise ValueError("摘要请求失败") from exc
+
+    async def request(self, model, label, messages, tools, token, summary=False):
+        await self.controller.checkpoint()
+        self.bus.publish(EventType.LOG, label)
+        self.trace.begin("model", label.splitlines()[0])
+        try:
+            msg = await model.ask(messages, tools, token)
+        except Exception:
+            self.trace.active.update(usage_counts(model.usage))
+            if summary:
+                self.trace.end("运行失败")
+            raise
+        counts = usage_counts(model.usage)
+        self.trace.active.update(counts)
+        self.ctx.spent += counts.get("total", counts.get("input", 0) + counts.get("output", 0))
+        self.ctx.stats["spent"] = self.ctx.spent
+        self.trace.end()
+        if not summary:
+            self.ctx.records.append(
+                {
+                    "stage": label,
+                    "content": msg.get("content") or "",
+                    "proposed": [c["function"]["name"] for c in msg.get("tool_calls") or []],
+                }
+            )
+        if self.ctx.spent * 10 >= self.ctx.task_limit * 9:
+            try:
+                await self.ctx.checkpoint()
+            except ValueError as exc:
+                raise BudgetStop(str(exc)) from exc
+            raise BudgetStop
+        return msg
+
+    async def ask(self, model, messages, tools=None, token=None, *, reserve=2):
+        if tools is not None and self.ctx.refs:
+            tools = [*tools, READ_SCHEMA]
+        assembled = await self.ctx.build(messages, tools, reserve)
+        try:
+            return await self.request(model, self.label, assembled, tools, token)
         except httpx.TimeoutException as exc:
             raise TimeoutError from exc
-        finally:
-            self.trace.active.update(usage_counts(model.usage))
-        self.trace.end()
-        return msg
 
     def finish_tool(self, result):
         self.trace.end("运行失败" if result.startswith("工具错误：") else "已完成")
@@ -140,10 +185,14 @@ class Runtime:
     async def loop(self, model, messages, final, *, phase=None, reserve=0, use_tools=True):
         while True:
             if self.remaining <= reserve:
-                raise ValueError("模型调用上限不足以完成复核和修订，请提高上限。")
+                raise ValueError("模型调用上限不足以完成后续步骤，请提高上限。")
             await self.step(phase or ("生成回答" if final else "执行计划步骤"))
             msg = await self.ask(
-                model, messages, self.definitions if use_tools else None, self.token if final else None
+                model,
+                messages,
+                self.definitions if use_tools else None,
+                self.token if final else None,
+                reserve=max(2, reserve),
             )
             await self.controller.checkpoint()
             messages.append(msg)
@@ -160,10 +209,15 @@ class Runtime:
                 raise ValueError("单轮请求工具过多。")
             if final:
                 self.bus.publish(EventType.RESET)
+            self.ctx.stats["pending"] = tokens([msg])
             for call in calls:
                 await self.controller.checkpoint()
                 fn = call["function"]
-                if fn["name"] in self.external.names:
+                if fn["name"] == READER and self.ctx.refs:
+                    self.trace.begin("tool", "读取工具结果")
+                    result = await self.ctx.read(fn["arguments"])
+                    self.finish_tool(result)
+                elif fn["name"] in self.external.names:
                     self.trace.begin("tool", "MCP · " + self.external.label(fn["name"]))
                     result = await self.external.call(fn["name"], fn["arguments"])
                     self.finish_tool(result)
@@ -173,15 +227,34 @@ class Runtime:
                     )
                 else:
                     result = self.tool(fn["name"], fn["arguments"])
+                if fn["name"] != READER:
+                    result = await self.ctx.offload(fn["name"], result)
+                self.ctx.records.append({"tool": fn["name"], "result": result[:1500]})
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                self.ctx.stats["pending"] += tokens([messages[-1]])
+                self.trace.publish()
 
     def token(self, text):
         self.bus.publish(EventType.TOKEN, text)
 
-    async def run(self, history, query):
-        return await self.controller.run(
-            lambda: self._execute(history, query), self.bus, trace=self.trace
-        )
+    async def run(self, history, query, *, store=None, summary=None, resume=None, interrupted=()):
+        self.ctx = Context(self, store, history, query, interrupted)
+        self.summary_ref, self.resume_ref = summary, resume
+        self.external.keep_full = store is not None
+        turn = {"query": query}
+        try:
+            turn["answer"] = await self.controller.run(
+                lambda: self._execute(history, query), self.bus, trace=self.trace
+            )
+            return turn["answer"]
+        except Exception as exc:
+            turn["error"] = str(exc)
+            raise
+        finally:
+            if self.trace.context is not None:
+                turn["status"] = self.controller.state.value
+                self.ctx.retained(history, turn)
+                self.trace.publish()
 
     async def _execute(self, history, query):
         strategy = STRATEGIES.get(self.agent["strategy"])
@@ -190,15 +263,27 @@ class Runtime:
         self.bus.publish(EventType.LOG, self.agent["strategy"] + " · " + self.cfg["model"])
         if self.cfg["code"] == "offline":
             return await self.offline(history, query, strategy.name)
+        await self.ctx.load(self.summary_ref, self.resume_ref)
         messages = [
             {"role": "system", "content": self.agent["prompt"]},
-            *history,
             {"role": "user", "content": query},
         ]
         async with httpx.AsyncClient(timeout=60) as client, self.external:
-            return await strategy.execute(
-                self, ChatModel(self.cfg, client, self.controller.checkpoint), messages
-            )
+            self.model = ChatModel(self.cfg, client, self.controller.checkpoint)
+            try:
+                answer = await strategy.execute(self, self.model, messages)
+                await self.ctx.periodic(query, answer)
+                return answer
+            except BudgetStop as stop:
+                if stop.args:
+                    raise ValueError(str(stop)) from stop
+                self.controller.handoff = True
+                last = self.ctx.records[-1] if self.ctx.records else {}
+                text = last.get("content", "")
+                return (
+                    (text + "\n\n" if text else "")
+                    + "单任务 Token 用量已达到 90% 保护阈值，已保存中间结果。点击「继续任务」可在新任务中接续。"
+                )
 
     async def offline(self, history, query, strategy):
         """Simulate decisions only. Tools still use the normal authorization and execution path."""

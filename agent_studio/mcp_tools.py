@@ -146,6 +146,7 @@ def alias(server, tool):
 class ToolSessions:
     def __init__(self, servers, allowed, credentials=None):
         self.credentials = credentials
+        self.keep_full = False
         self.stack = AsyncExitStack()
         self.sessions = {}
         self.entries = {}
@@ -217,7 +218,7 @@ class ToolSessions:
             if self.credentials:
                 text = self.credentials.redact(server, text)
             return ("工具错误：" if response.isError else "") + (text or "未返回文本或结构化内容")[
-                :20000
+                : None if self.keep_full else 20000
             ]
         except ValueError:
             raise

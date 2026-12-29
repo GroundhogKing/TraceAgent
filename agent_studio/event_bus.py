@@ -6,6 +6,8 @@ from enum import StrEnum
 
 
 class EventType(StrEnum):
+    SUMMARY = "summary"
+    CHECKPOINT = "checkpoint"
     TRACE = "trace"
     STATE = "state"
     LOG = "log"

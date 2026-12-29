@@ -3,7 +3,7 @@
 from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QListView
+from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QListView, QProgressBar
 
 PATHS = {
     "chat": "M5 4H19Q21 4 21 6V15Q21 17 19 17H10L4 21V17Q3 17 3 15V6Q3 4 5 4M7 9H17M7 13H13",
@@ -78,6 +78,57 @@ class Select(QComboBox):
         )
         painter.drawLine(-4, -2, 0, 2)
         painter.drawLine(0, 2, 4, -2)
+
+
+class ContextMeter(QProgressBar):
+    """A compact, accessible readout independent of the trace selection."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("当前会话上下文占用")
+        self.setFixedHeight(36)
+        self.setMinimumWidth(62)
+        self.hide()
+
+    def display(self, used, limit, source):
+        self.setRange(0, limit)
+        self.setValue(min(used, limit))
+        ratio = used / limit
+        self.percent = "<0.1%" if 0 < ratio < 0.001 else f"{ratio:.1%}"
+        self.tint = QColor("#b64846" if ratio > 1 else "#ad640c" if ratio > 0.8 else "#5365de")
+        info = (
+            f"上下文  {used:,} / {limit:,} Token（{self.percent}）\n"
+            f"剩余  {max(0, limit - used):,} Token\n{source}"
+        )
+        self.setToolTip(info)
+        self.setAccessibleDescription(info)
+        self.show()
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        font = self.font()
+        font.setPixelSize(12)
+        painter.setFont(font)
+        width = min(144, self.width() - 6)
+        left = (self.width() - width) // 2
+        bounds = QRectF(left, 1, width, 20)
+        align = Qt.AlignHCenter
+        if width >= painter.fontMetrics().horizontalAdvance("上下文  " + self.percent):
+            painter.setPen(QColor("#65718b"))
+            painter.drawText(bounds, Qt.AlignLeft | Qt.AlignVCenter, "上下文")
+            align = Qt.AlignRight
+        painter.setPen(self.tint)
+        painter.drawText(bounds, align | Qt.AlignVCenter, self.percent)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#e9edfa"))
+        painter.drawRoundedRect(QRectF(left, 25, width, 5), 2.5, 2.5)
+        if self.value() > 0:
+            painter.setBrush(self.tint)
+            painter.drawRoundedRect(
+                QRectF(left, 25, max(3, width * self.value() / self.maximum()), 5), 2.5, 2.5
+            )
 
 
 class Switch(QCheckBox):

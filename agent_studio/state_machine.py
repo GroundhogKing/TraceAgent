@@ -12,6 +12,7 @@ class RunState(Enum):
     PAUSING = "正在暂停"
     PAUSED = "已暂停"
     COMPLETED = "已完成"
+    HANDOFF = "待接续"
     CANCELLED = "已停止"
     FAILED = "运行失败"
     TIMED_OUT = "已超时"
@@ -23,6 +24,7 @@ class RunEvent(Enum):
     SUSPEND = auto()
     RESUME = auto()
     COMPLETE = auto()
+    HANDOFF = auto()
     CANCEL = auto()
     FAIL = auto()
     TIMEOUT = auto()
@@ -34,6 +36,7 @@ TRANSITIONS = {
     (RunState.PAUSING, RunEvent.SUSPEND): RunState.PAUSED,
     (RunState.PAUSING, RunEvent.RESUME): RunState.RUNNING,
     (RunState.PAUSED, RunEvent.RESUME): RunState.RUNNING,
+    (RunState.RUNNING, RunEvent.HANDOFF): RunState.HANDOFF,
     (RunState.RUNNING, RunEvent.COMPLETE): RunState.COMPLETED,
 }
 for active in (RunState.RUNNING, RunState.PAUSING, RunState.PAUSED):
@@ -45,6 +48,7 @@ for active in (RunState.RUNNING, RunState.PAUSING, RunState.PAUSED):
 class RunController:
     def __init__(self, timeout=120):
         self.state = RunState.PENDING
+        self.handoff = False
         self.timeout = timeout
         self._loop = None
 
@@ -110,7 +114,7 @@ class RunController:
             self.transition(RunEvent.FAIL)
             raise
         else:
-            self.transition(RunEvent.COMPLETE)
+            self.transition(RunEvent.HANDOFF if self.handoff else RunEvent.COMPLETE)
             return result
         finally:
             self._loop = None

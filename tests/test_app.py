@@ -12,6 +12,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from agent_studio.desktop import Window, new_agent
+from agent_studio.event_bus import EventType
+from agent_studio.mcp_tools import alias
 from agent_studio.models import validate
 from agent_studio.runtime import PLAN, REACT, TOOLS, Runtime, calculate, execute
 
@@ -49,6 +51,150 @@ class DemoTests(unittest.TestCase):
         w.model.setText("test")
         w.apply_model()
 
+    def test_session_context_meter(self):
+        self.configure()
+        self.add_test_agent("测试", REACT)
+        w = self.w
+        meter = w.context_meter
+        self.assertTrue(meter.isHidden())
+
+        def trace(used):
+            return {
+                "elapsed": 50,
+                "steps": [],
+                "context": {
+                    "limit": 32768,
+                    "samples": [{"step": 1, "used": used, "before": used, "parts": {"query": used}}],
+                },
+            }
+
+        turns = [
+            {
+                "status": "已完成",
+                "query": "问题",
+                "name": "测试",
+                "answer": "回答",
+                "log": [],
+                "trace": trace(n),
+            }
+            for n in (1024, 4096)
+        ]
+        w.session = {"agent": w.state["agents"][0]["id"], "turns": turns}
+        w.render()
+        w.select_latest()
+        w.trace_turn.setCurrentIndex(0)
+        self.assertFalse(meter.isHidden())
+        self.assertEqual((meter.value(), meter.maximum()), (4096, 32768))
+        w.receive(EventType.TRACE, json.dumps(trace(28672)))
+        self.assertIn("87.5%", meter.toolTip())
+        live = trace(28672)
+        live["steps"] = [{"kind": "model", "input": 30000}]
+        w.receive(EventType.TRACE, json.dumps(live))
+        self.assertIn("接口返回", meter.toolTip())
+        self.assertIn("2,768", meter.toolTip())
+        live["context"]["retained"] = 1000
+        w.receive(EventType.TRACE, json.dumps(live))
+        self.assertEqual(meter.value(), 1000)
+        self.assertIn("会话保留内容", meter.toolTip())
+        w.new_chat()
+        self.assertTrue(meter.isHidden())
+
+    def test_continue_after_mcp_auth_failure(self):
+        self.configure()
+        self.add_test_agent("接续", REACT)
+        w = self.w
+        tool = {"name": "search", "description": "检索", "schema": {"type": "object"}}
+        target = "https://example.org/mcp"
+        server = {
+            "id": "rag",
+            "name": "TraceRAG",
+            "transport": "http",
+            "target": target,
+            "enabled": True,
+            "tools": [tool],
+            "credential_id": "missing",
+            "credential_target": target,
+        }
+        key = alias(server, tool)
+        w.state["mcp_servers"] = [server]
+        w.state["agents"][0]["tools"] = [key]
+        question = "请讲讲 TraceRAG 服务器项目的模块和架构"
+        calls = []
+
+        async def ask(model, messages, tools=None, token=None):
+            calls.append(messages.copy())
+            if messages[-1]["role"] == "tool":
+                return {"role": "assistant", "content": "分析完成"}
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c", "function": {"name": key, "arguments": "{}"}}],
+            }
+
+        with patch("agent_studio.runtime.ChatModel.ask", ask):
+            w.input.setPlainText(question)
+            w.send()
+            failed = self.wait()
+            self.assertEqual(failed["status"], "运行失败")
+            self.assertIn("MCP 认证缺失", failed["error"])
+            with patch("agent_studio.mcp_tools.ToolSessions.call", return_value="模块列表"):
+                w.input.setPlainText("继续，MCP认证通过了")
+                w.send()
+                self.assertEqual(self.wait()["answer"], "分析完成")
+        self.assertEqual(calls[1][1]["content"], question)
+        self.assertIn("MCP 认证", calls[1][2]["content"])
+        self.assertEqual(calls[1][-1]["content"], "继续，MCP认证通过了")
+        self.assertNotIn("tool_calls", str(calls[1]))
+
+    def test_workspace_resume(self):
+        w = self.w
+        self.add_test_agent("接续", REACT)
+        self.configure()
+        self.assertEqual(w.context_window.value(), 256)
+        w.context_window.setValue(32)
+        w.save_agent()
+        self.assertNotIn("context_k", w.state["profiles"]["custom"])
+        folder = self.root / "project"
+        folder.mkdir()
+        w.set_workspace(str(folder))
+        calls = []
+
+        async def ask(model, messages, tools=None, token=None):
+            calls.append(messages)
+            model.usage = {"total_tokens": 32 * 1024 * 9 if len(calls) == 1 else 50}
+            return {"role": "assistant", "content": "进度" if len(calls) == 1 else "完成"}
+
+        with patch("agent_studio.models.ChatModel.ask", ask):
+            w.input.setPlainText("原始任务描述")
+            w.send()
+            first = self.wait()
+            self.assertEqual(first["status"], "待接续")
+            self.assertTrue(list(folder.rglob("checkpoint-*.json")))
+            w.new_chat()
+            self.assertFalse(w.workspace)
+            self.w = restored = Window(self.root)
+            self.addCleanup(restored.close)
+            restored.history.setCurrentRow(0)
+            self.assertEqual(restored.workspace, str(folder))
+            restored.trace_group.button(2).click()
+            self.assertIn("已保存任务检查点", restored.trace.toPlainText())
+
+            restored.resume_button.click()
+            second = self.wait()
+            self.assertEqual(second["answer"], "完成")
+            self.assertEqual(second["parent"], first["id"])
+            self.assertIn("原始任务描述", str(calls[1]))
+            self.assertIn("进度", str(calls[1]))
+            self.assertIsNone(restored.pending_task())
+            restored.trace_turn.setCurrentIndex(2)
+            self.assertEqual(restored.tokens.text(), f"{32 * 1024 * 9 + 50:,}")
+            self.assertIn("共 2 轮", restored.status.text())
+            restored.trace_group.button(2).click()
+            self.assertIn("各轮峰值", restored.trace.toPlainText())
+            restored.trace_turn.setCurrentIndex(1)
+            self.assertEqual(restored.tokens.text(), "50")
+            self.assertTrue(restored.total_context.isHidden())
+
     def test_offline(self):
         w = self.w
         self.add_test_agent("本地", REACT)
@@ -72,17 +218,21 @@ class DemoTests(unittest.TestCase):
         self.addCleanup(restored.close)
         self.assertEqual(restored.active_model["code"], "offline")
         restored.history.setCurrentRow(0)
-        self.assertEqual(restored.trace_turn.count(), 2)
+        self.assertEqual(restored.trace_turn.count(), 3)
         self.assertEqual(restored.tokens.text(), "0")
         self.assertIn("运行失败", restored.trace.toPlainText())
         restored.trace_turn.setCurrentIndex(0)
         restored.trace_group.button(2).click()
-        self.assertIn("120", restored.trace.toPlainText())
+        self.assertNotIn("120", restored.trace.toPlainText())
+        restored.trace_group.button(2).click()
+        self.assertIn("离线测试", restored.trace.toPlainText())
         self.assertNotEqual(restored.elapsed.text(), "—")
         w.strategy.setCurrentText(REACT)
         w.save_agent()
         self.configure()
-        with patch("agent_studio.runtime.ChatModel.ask", return_value={"role": "assistant", "content": "OK"}) as ask:
+        with patch(
+            "agent_studio.runtime.ChatModel.ask", return_value={"role": "assistant", "content": "OK"}
+        ) as ask:
             w.input.setPlainText("新问题")
             w.send()
             self.assertEqual(self.wait()["answer"], "OK")
@@ -178,6 +328,43 @@ class DemoTests(unittest.TestCase):
         restored.history.setCurrentRow(1)
         self.assertIn("168", restored.chat.toPlainText())
         self.assertNotIn("calculator", restored.state["enabled"])
+
+    def test_service_grant(self):
+        w = self.w
+        self.add_test_agent("测试", REACT)
+        server = {
+            "id": "rag",
+            "name": "TraceRAG",
+            "target": "https://example.org/mcp",
+            "transport": "http",
+            "enabled": True,
+            "tools": [{"name": "search"}, {"name": "list"}],
+        }
+        w.replace_server(None, server)
+        grant = w.service_grants["rag"]
+        self.assertEqual(w.external_options.count(), 1)
+        self.assertFalse(grant.toggle.isChecked())
+        QTest.keyClick(grant.toggle, Qt.Key_Space)
+        w.save_agent()
+        agent = w.state["agents"][0]
+        self.assertEqual(set(agent["tools"]) - set(TOOLS), set(grant.keys))
+        w.toggle_server(server, False)
+        self.assertFalse(grant.toggle.isEnabled())
+        w.toggle_server(server, True)
+        changed = {**server, "tools": [{"name": "search"}, {"name": "new"}]}
+        w.replace_server(server, changed)
+        grant = w.service_grants["rag"]
+        self.assertIn("部分授权", grant.caption.text())
+        w.save_agent()
+        self.assertEqual(set(agent["tools"]) - set(TOOLS), {alias(changed, changed["tools"][0])})
+        grant.toggle.click()
+        w.save_agent()
+        self.assertEqual(set(agent["tools"]), set(TOOLS))
+        grant.toggle.click()
+        w.save_agent()
+        self.assertEqual(set(agent["tools"]) - set(TOOLS), set(grant.keys))
+        w.edit_agent(-1)
+        self.assertFalse(grant.toggle.isChecked())
 
     def test_controls(self):
         self.add_test_agent("A", REACT)

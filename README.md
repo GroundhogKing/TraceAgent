@@ -27,6 +27,14 @@ py -3.13 -m venv .venv
 
 智能体回答支持 [Markdown 排版](docs/guide.md#对话排版)，包括标题、列表、代码块和表格。
 
+## 会话工作区与上下文
+
+对话顶部的进度条在运行时显示当前主请求占用，结束后按会话保留内容重新估算。悬停可查看用量、剩余容量和数据来源。
+
+在「对话工作台」为当前会话选择工作区。未指定时使用项目下的 `workspace/`。TraceAgent 在工作区的 `.traceagent/` 目录保存摘要、大型工具结果和任务检查点，选择目录不会授予模型浏览其他文件的权限。
+
+「智能体」中可设置 32 K–1 M 的上下文，默认 256 K。在线任务失败或超时后，可在原会话补充说明或输入「继续」。在线会话自动压缩长历史，任务达到累计预算保护阈值后可点击「继续任务」。打开「任务追踪 → 上下文」可查看单次请求的窗口占用和主要构成。多轮对话选择「全部轮次」可查看峰值上下文、累计耗时和 Token 消耗。详见[工作区与上下文](docs/guide.md#工作区与上下文)。
+
 ## 接入模型与工具
 
 ### 如何比较三种执行策略？
@@ -35,8 +43,8 @@ py -3.13 -m venv .venv
 
 ### 如何让智能体检索 TraceRAG？
 
-在「工具中心」添加 STDIO 或 Streamable HTTP 服务，发现工具后到「智能体」逐项授权。公网 [TraceRAG](https://github.com/GroundhogKing/TraceRAG) 可使用 HTTPS 端点与 Bearer Token，详见[接入示例](docs/guide.md#接入-tracerag)。
+在「工具中心」添加 STDIO 或 Streamable HTTP 服务，发现工具后到「智能体」按服务授权。公网 [TraceRAG](https://github.com/GroundhogKing/TraceRAG) 可使用 HTTPS 端点与 Bearer Token，详见[接入示例](docs/guide.md#接入-tracerag)。
 
-模型密钥、会话记录和 MCP 凭据的保存方式见[模型设置与隐私](docs/guide.md#模型设置与隐私)。请勿公开个人 `.env` 和 `data/`。
+模型密钥、会话记录和 MCP 凭据的保存方式见[模型设置与隐私](docs/guide.md#模型设置与隐私)。请勿公开个人 `.env`、`data/`、`workspace/` 和工作区内的 `.traceagent/`。
 
 [使用指南](docs/guide.md) · [系统架构](docs/guide.md#系统架构) · [模型配置示例](.env.example) · [回归测试](docs/guide.md#回归测试) · [MIT 许可证](LICENSE)
