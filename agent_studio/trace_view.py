@@ -85,9 +85,38 @@ def overview(turn):
                 section, _, name = name.partition(" / ")
         else:
             section = "执行"
-            name = "模型调用" if kind == "model" else "离线步骤"
+            name = {"model": "模型调用", "local": "本地语义检索"}.get(kind, "离线步骤")
         sections.setdefault(section, {}).setdefault(name, []).append(step)
     parts = []
+    ctx = trace.get("context") or {}
+    if ctx.get("memories_saved"):
+        parts.append(heading(f"已写入 {ctx['memories_saved']} 条全局记忆"))
+    if "bm25_hits" in ctx:
+        mode = (
+            "本地模型缺失，请运行 setup_models.py"
+            if ctx.get("embedding_missing")
+            else "本地向量推理失败"
+            if ctx.get("embedding_failed")
+            else f"语义 {ctx['semantic_hits']}"
+        )
+        count = ctx.get("memory_searches", 1)
+        parts.append(heading(f"记忆搜索 {count} 次 · 最近一次 · {mode} · BM25 {ctx['bm25_hits']}"))
+    if turn.get("memory_status"):
+        parts.append(heading("后台记忆 · " + escape(turn["memory_status"])))
+        for attempt in turn.get("memory_traces", []):
+            saved = (attempt.get("context") or {}).get("memories_saved")
+            if saved is not None:
+                parts.append(metric("新增或更新", f"{saved} 条"))
+            forgotten = (attempt.get("context") or {}).get("memories_forgotten")
+            if forgotten:
+                parts.append(metric("超限遗忘", f"{forgotten} 条"))
+            total, detail = summary(attempt, False)
+            parts.append(metric("后台 Token", total))
+            parts.append(heading(detail))
+            for step in attempt["steps"]:
+                parts.append(metric(escape(step["name"]), duration(step.get("duration"))))
+    if ctx.get("memory_error"):
+        parts.append(heading("部分记忆处理未完成"))
     if active:
         parts.extend([heading("当前步骤"), f"<b>{escape(active['name'])}</b>"])
     if errors:
@@ -141,6 +170,7 @@ BLOCKS = {
     "system": ("系统提示", "#6876da"),
     "tools": ("工具定义", "#9480cd"),
     "summary": ("历史摘要", "#269785"),
+    "memory": ("全局记忆", "#8861c9"),
     "history": ("近期对话", "#3d92be"),
     "handoff": ("任务交接", "#96724d"),
     "query": ("当前问题", "#4054cd"),
@@ -221,6 +251,10 @@ def context_view(turn, index=-1):
         f'<p style="margin-top:4px;margin-bottom:6px;font-size:13px;color:{color}">{used:,} / {limit:,}（{source}）</p>',
         meter(ratio, color),
     ]
+    if item.get("memories"):
+        if "digest_count" in item:
+            parts.append(metric("摘要 / 搜索", f"{item['digest_count']} 条 / {item['search_count']} 条"))
+        parts.append(metric("全局记忆", f"{item['memories']} 条 · 约 {item['parts']['memory']:,} Token"))
     if not item["step"]:
         parts.append(heading("超出容量，未发送"))
     if item["before"] > item["used"]:

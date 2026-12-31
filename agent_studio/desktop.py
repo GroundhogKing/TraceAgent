@@ -16,15 +16,12 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
@@ -38,7 +35,11 @@ from .chat_view import ChatView
 from .context import session_history
 from .credentials import TYPES, CredentialManager
 from .event_bus import EventBus, EventType
+from .graph_view import GraphDialog
 from .mcp_tools import alias, discover, validate_server
+from .memory import MemoryStore
+from .memory_jobs import binding, mark_turn, next_batch, process_batch
+from .memory_view import MemoryPage
 from .models import PRESETS, ChatModel, profiles, validate
 from .runtime import PLAN, REACT, TOOLS, Runtime, execute
 from .state_machine import RunController, RunEvent, RunState
@@ -57,50 +58,7 @@ from .trace_view import (
     timeline,
     token_chart,
 )
-
-
-def label(text, style="note", wrap=False):
-    w = QLabel(text)
-    w.setTextFormat(Qt.PlainText)
-    w.setObjectName(style)
-    w.setWordWrap(wrap)
-    return w
-
-
-def button(text, callback, style=""):
-    w = QPushButton(text)
-    w.setObjectName(style)
-    w.clicked.connect(callback)
-    w.setCursor(Qt.PointingHandCursor)
-    return w
-
-
-def row(parent, *widgets):
-    box = QHBoxLayout()
-    box.setSpacing(10)
-    for w in widgets:
-        if w is None:
-            box.addStretch()
-        else:
-            box.addWidget(w)
-    parent.addLayout(box)
-    return box
-
-
-def panel(style="panel"):
-    w = QFrame()
-    w.setObjectName(style)
-    box = QVBoxLayout(w)
-    box.setContentsMargins(18, 18, 18, 18)
-    box.setSpacing(12)
-    return w, box
-
-
-def field(box, name, widget):
-    box.addWidget(label(name))
-    widget.setAccessibleName(name)
-    box.addWidget(widget)
-    return widget
+from .widgets import button, field, label, panel, row
 
 
 def capacity():
@@ -125,6 +83,8 @@ def new_agent(name, strategy):
         "strategy": strategy,
         "limit": 12,
         "context_k": 256,
+        "memory_read": False,
+        "memory_extract": False,
         "prompt": "你是可靠的中文助手。根据任务使用可用工具，基于实际结果回答。",
         "tools": list(TOOLS),
     }
@@ -250,10 +210,14 @@ class CredentialDialog(QDialog):
         self.var_label.setVisible(persistent)
         slug = re.sub("[^A-Z0-9]+", "_", self.name.text().upper()).strip("_")[:48] or self.suffix
         self.var.setPlaceholderText("MCP_" + slug + ("_KEY" if custom else "_TOKEN"))
+        self.note.setVisible(
+            persistent
+            or bool(self.credential_id and self.manager.items.get(self.credential_id, {}).get("env_key"))
+        )
         self.note.setText(
             "密钥将明文写入项目 .env，请勿分享该文件。"
             if persistent
-            else "关闭应用后需重新填写密钥。切换为临时保存将移除原持久化条目。"
+            else "改为临时保存将移除原 .env 条目。"
         )
 
     def submit(self):
@@ -358,12 +322,7 @@ class ServerDialog(QDialog):
             "python 或可执行文件的绝对路径" if local else "http://127.0.0.1:8000/mcp"
         )
         self.note.setText(
-            (
-                "连接将以当前用户身份启动程序，仅使用可信命令。参数会明文保存，请勿填写密钥。"
-                if local
-                else "填写完整的 MCP 端点。所选凭据将发送至此地址。"
-            )
-            + " 修改连接目标后需重新授权。"
+            "仅运行可信命令。参数明文保存，请勿填写密钥。" if local else "所选凭据将发送至此地址。"
         )
 
     def submit(self):
@@ -524,7 +483,9 @@ class Window(QWidget):
                 agent
                 for agent in self.state["agents"]
                 if not any(
-                    {"context_k": 256, **agent} == {**preset, "id": agent["id"]} for preset in defaults
+                    {"context_k": 256, "memory_read": False, "memory_extract": False, **agent}
+                    == {**preset, "id": agent["id"]}
+                    for preset in defaults
                 )
             ]
             self.state["agent_defaults_removed"] = True
@@ -533,7 +494,10 @@ class Window(QWidget):
             self.save()
         self.credentials = CredentialManager(root, self.state, self.save)
         self.configs = profiles(Path(root) / ".env", self.state["profiles"])
-        self.worker = self.session = None
+        self.worker = self.session = self.memory_worker = None
+        self.memory_timer = QTimer(self)
+        self.memory_timer.setSingleShot(True)
+        self.memory_timer.timeout.connect(self.schedule_memory)
         self.closing = False
         self.setObjectName("root")
         self.setStyleSheet(STYLE)
@@ -550,14 +514,13 @@ class Window(QWidget):
         body.addWidget(rail)
         row(side, symbol("logo", 34), label("TraceAgent", "brand"), None)
         side.addSpacing(24)
-        side.addWidget(label("   工作空间", "caption"))
         self.stack = QStackedWidget()
         body.addWidget(self.stack, 1)
         self.nav = []
-        for i, name in enumerate(["对话工作台", "智能体", "工具中心", "模型管理"]):
+        for i, name in enumerate(["对话工作台", "智能体", "工具中心", "模型管理", "记忆管理"]):
             nav = decorate(
                 button("   " + name, lambda _, n=i: self.navigate(n), "nav"),
-                ["chat", "bot", "tools", "models"][i],
+                ["chat", "bot", "tools", "models", "memory"][i],
                 "#edf1ff",
                 19,
             )
@@ -573,10 +536,12 @@ class Window(QWidget):
         self.agent_page()
         self.tool_page()
         self.model_page()
+        self.memory_page = MemoryPage(self)
         self.update_model()
         self.refresh_agents()
         self.refresh_sessions()
         self.navigate(0)
+        self.memory_timer.start(0)
 
     def save(self):
         try:
@@ -590,6 +555,8 @@ class Window(QWidget):
         return True
 
     def navigate(self, index):
+        if index == 4:
+            self.memory_page.load()
         self.stack.setCurrentIndex(index)
         for i, b in enumerate(self.nav):
             b.setChecked(i == index)
@@ -627,15 +594,17 @@ class Window(QWidget):
         fields.setSpacing(12)
         box.addWidget(self.connection_fields)
         self.model = field(fields, "模型 ID", QLineEdit())
-        self.url = field(fields, "API Base URL  ·  不含 /chat/completions", QLineEdit())
-        self.key = field(fields, "API Key  ·  手动填写仅本次运行有效", QLineEdit())
+        self.url = field(fields, "API Base URL", QLineEdit())
+        self.key = field(fields, "API Key", QLineEdit())
+        self.url.setToolTip("填写接口根地址，不含 /chat/completions。")
+        self.key.setToolTip("手动输入的密钥仅本次运行有效，更换地址后需重新填写。")
         self.key.setEchoMode(QLineEdit.Password)
         self.stream = Switch("流式输出")
         box.addWidget(self.stream)
         self.model_status = label("", wrap=True)
         box.addWidget(self.model_status)
         self.test = button("测试连接", self.probe)
-        self.cost_note = label("测试仅发送「请只回复 OK」，可能产生少量费用。")
+        self.cost_note = label("测试可能产生少量费用。")
         row(
             box,
             self.cost_note,
@@ -654,9 +623,9 @@ class Window(QWidget):
         for widget in (self.connection_fields, self.test, self.cost_note):
             widget.setVisible(not offline)
         self.connection_note.setText(
-            "离线测试使用本地规则模拟决策，不联网，无需 API Key。可测试计算、时间、文本统计和工具授权，不支持自由问答。"
+            "仅模拟本地任务，不支持自由问答。"
             if offline
-            else "模型会接收当前问题、提示词、工具结果及会话历史、摘要及接续资料。切换地址后请确认接收方可信。"
+            else "对话、相关记忆和工具结果会发送至所选接口，请确认地址可信。"
         )
         self.model.setText(cfg["model"])
         self.url.setText(cfg["url"])
@@ -670,11 +639,11 @@ class Window(QWidget):
         self.key.setPlaceholderText(
             "留空沿用此地址的密钥" if self.previous_key else "本机免鉴权接口可留空"
         )
-        self.model_status.setText(
-            "点击保存并启用后，在工作台选择自己的智能体即可测试。"
-            if cfg["code"] == "offline"
-            else "更改地址后需要重新填写密钥。预设模型 ID 可按账户修改。"
-        )
+        self.show_model_status("")
+
+    def show_model_status(self, message):
+        self.model_status.setText(message)
+        self.model_status.setVisible(bool(message))
 
     def form_config(self):
         cfg = {
@@ -688,7 +657,7 @@ class Window(QWidget):
             validate(cfg)
             return cfg
         except ValueError as exc:
-            self.model_status.setText(str(exc))
+            self.show_model_status(str(exc))
 
     def apply_model(self):
         if cfg := self.form_config():
@@ -699,12 +668,13 @@ class Window(QWidget):
             self.update_model()
             self.reset_key()
             if self.save():
-                self.model_status.setText("已启用 · " + PRESETS[k][0] + "，下一条消息使用此配置。")
+                self.show_model_status("已启用 · " + PRESETS[k][0])
+                self.restart_memory()
 
     def update_model(self):
         k = self.state["active"]
         self.active_model = self.configs.get(k)
-        message = "在模型管理中配置服务商，或选择离线测试。"
+        message = ""
         if self.active_model:
             try:
                 validate(self.active_model)
@@ -730,7 +700,7 @@ class Window(QWidget):
                         raise ValueError("未收到文本。")
                     return "连接成功，模型已返回文本。"
 
-            self.model_status.setText("正在测试连接…")
+            self.show_model_status("正在测试连接…")
             self.start(job, True)
 
     def agent_page(self):
@@ -748,38 +718,50 @@ class Window(QWidget):
         side.addWidget(self.listing)
         right, box = panel()
         panes.addWidget(right)
+        box.setSpacing(8)
         self.name = field(box, "名称", QLineEdit())
-        self.strategy = field(box, "执行策略", Select())
+        box.addWidget(label("工作流范式"))
+        self.strategy = Select()
+        self.strategy.setAccessibleName("工作流范式")
         self.strategy.addItems(list(STRATEGIES))
-        self.hint = label("", wrap=True)
-        box.addWidget(self.hint)
-        self.strategy.currentTextChanged.connect(self.explain)
+        self.view_graph = decorate(button(" 查看状态图", self.show_graph), "graph")
+        row(box, self.strategy, self.view_graph).setStretch(0, 1)
+        for index, strategy in enumerate(STRATEGIES.values()):
+            self.strategy.setItemData(index, strategy.description, Qt.ToolTipRole)
         self.prompt = field(box, "系统提示词", QPlainTextEdit())
         self.prompt.setMinimumHeight(96)
         self.limit = QSpinBox()
         self.limit.setRange(4, 40)
         self.limit.setButtonSymbols(QSpinBox.NoButtons)
         self.limit.setAlignment(Qt.AlignCenter)
-        self.limit.setFixedWidth(60)
+        self.limit.setFixedWidth(112)
+        self.limit.setToolTip("包含规划、汇总和记忆提取等模型调用。")
         row(
             box,
-            label("模型调用上限（含规划和汇总）"),
+            label("模型调用上限"),
+            None,
             button("−", self.limit.stepDown),
             self.limit,
             button("+", self.limit.stepUp),
-            None,
         )
         self.context_window = capacity()
         self.context_window.setToolTip("32–1024 K，默认 256 K。请按所用模型支持的容量设置。")
         row(
             box,
-            label("上下文容量（32 K – 1 M）"),
+            label("上下文容量"),
             None,
             button("−", self.context_window.stepDown),
             self.context_window,
             button("+", self.context_window.stepUp),
         )
-        box.addWidget(label("授权工具  ·  同时受工具中心的全局开关约束"))
+        self.memory_read = Switch("读取全局记忆")
+        self.memory_extract = Switch("自动写入记忆")
+        row(box, self.memory_read, self.memory_extract, None)
+        self.memory_read.setToolTip("会话开始时提供全局记忆摘要，在线模型可按需搜索更多记忆。")
+        self.memory_extract.setToolTip(
+            "明确记忆要求、纠正或累计 10 轮后后台提取。启用读取时也会整合相关旧记忆。"
+        )
+        box.addWidget(label("授权工具"))
         self.permissions = {k: Switch(v[0]) for k, v in TOOLS.items()}
         row(box, *self.permissions.values(), None)
         self.service_grants = {}
@@ -790,8 +772,8 @@ class Window(QWidget):
         row(box, self.remove_agent, self.notice, None, button("保存智能体", self.save_agent, "primary"))
         self.listing.currentRowChanged.connect(self.edit_agent)
 
-    def explain(self):
-        self.hint.setText(STRATEGIES[self.strategy.currentText()].description)
+    def show_graph(self):
+        GraphDialog(self.strategy.currentText(), self).exec()
 
     def refresh_agents(self, index=0):
         self.listing.blockSignals(True)
@@ -817,9 +799,10 @@ class Window(QWidget):
         a = self.state["agents"][i] if i >= 0 else new_agent("", REACT)
         self.name.setText(a["name"])
         self.strategy.setCurrentText(a["strategy"])
-        self.explain()
         self.prompt.setPlainText(a["prompt"])
         self.limit.setValue(a["limit"])
+        self.memory_read.setChecked(a.get("memory_read", False))
+        self.memory_extract.setChecked(a.get("memory_extract", False))
         self.context_window.setValue(a.get("context_k", 256))
         for k, w in self.permissions.items():
             w.setChecked(k in a["tools"])
@@ -842,12 +825,24 @@ class Window(QWidget):
             name=name,
             strategy=self.strategy.currentText(),
             limit=self.limit.value(),
+            memory_read=self.memory_read.isChecked(),
+            memory_extract=self.memory_extract.isChecked(),
             context_k=self.context_window.value(),
             prompt=self.prompt.toPlainText(),
             tools=[k for k, w in self.permissions.items() if w.isChecked()]
             + [key for grant in self.service_grants.values() for key in grant.granted],
         )
+        if not agents[i]["memory_read"]:
+            for session in self.state["sessions"]:
+                if session["agent"] == agents[i]["id"]:
+                    session.pop("memory_index", None)
+        if not agents[i]["memory_extract"]:
+            for session in self.state["sessions"]:
+                if session["agent"] == agents[i]["id"]:
+                    for turn in session["turns"]:
+                        turn.pop("memory_pending", None)
         self.refresh_agents(i)
+        self.restart_memory()
         if self.save():
             self.notice.setText("已保存")
 
@@ -860,6 +855,7 @@ class Window(QWidget):
             == QMessageBox.Yes
         ):
             self.state["agents"].pop(i)
+            self.restart_memory()
             self.refresh_agents()
             self.refresh_sessions()
             self.save()
@@ -898,16 +894,17 @@ class Window(QWidget):
             check.setChecked(k in self.state["enabled"])
             self.tool_checks[k] = check
             check.toggled.connect(self.save_tools)
-            row(box, symbol(k, 22), label(title, "heading"), label(k, "pill"), None, check)
-            box.addWidget(label(desc))
-            entry = QLineEdit()
-            entry.setPlaceholderText(
-                {"expression": "(18+6)*7", "text": "输入要统计的文本", "": "无需参数"}[param]
-            )
-            entry.setEnabled(bool(param))
-            output = label("等待测试", wrap=True)
+            header = row(box, symbol(k, 22), label(title, "heading"), label(k, "pill"), None, check)
+            check.setToolTip(desc)
+            entry = QLineEdit() if param else None
+            output = label("", wrap=True)
+            output.hide()
             test = button("本地测试", lambda _, key=k, e=entry, o=output: self.try_tool(key, e, o))
-            row(box, entry, test)
+            if entry is not None:
+                entry.setPlaceholderText({"expression": "(18+6)*7", "text": "输入要统计的文本"}[param])
+                row(box, entry, test)
+            else:
+                header.addWidget(test)
             box.addWidget(output)
         page.addStretch()
 
@@ -944,8 +941,6 @@ class Window(QWidget):
             w = layout.takeAt(0).widget()
             w.hide()
             w.deleteLater()
-        if not self.credentials.items:
-            layout.addWidget(label("暂无认证。可为 HTTP 服务创建 Bearer Token 或 API Key。", wrap=True))
         for key, item in self.credentials.items.items():
             card = QWidget()
             box = QVBoxLayout(card)
@@ -973,10 +968,6 @@ class Window(QWidget):
                 stale.hide()
                 stale.deleteLater()
         servers = self.state["mcp_servers"]
-        if not servers:
-            self.server_list.addWidget(
-                label("连接本地 STDIO 或 Streamable HTTP 服务，再为智能体授权工具。", wrap=True)
-            )
         for server in servers:
             item = QWidget()
             box = QVBoxLayout(item)
@@ -1051,6 +1042,7 @@ class Window(QWidget):
         self.save()
 
     def try_tool(self, key, entry, output):
+        output.show()
         param = TOOLS[key][2]
         try:
             output.setText(execute(key, {param: entry.text()} if param else {}, self.state["enabled"]))
@@ -1146,7 +1138,8 @@ class Window(QWidget):
         self.pause.hide()
         self.stop = button("停止", self.cancel, "danger")
         self.stop.hide()
-        row(write, label("Shift + Enter 换行"), None, self.pause, self.stop, self.submit)
+        self.input.setToolTip("Enter 发送，Shift + Enter 换行")
+        row(write, None, self.pause, self.stop, self.submit)
         box.addWidget(composer)
         split.addWidget(center)
         right, column = panel()
@@ -1299,6 +1292,7 @@ class Window(QWidget):
             == QMessageBox.Yes
         ):
             self.state["sessions"].pop(self.history.currentRow())
+            self.restart_memory()
             self.refresh_sessions()
             self.save()
 
@@ -1347,7 +1341,7 @@ class Window(QWidget):
         )
         if not self.session:
             self.welcome_title.setText("今天想完成什么任务？" if ready else "先配置对话模型")
-            self.welcome_note.setVisible(not ready)
+            self.welcome_note.setVisible(not ready and bool(self.welcome_note.text()))
             self.setup_model.setVisible(not ready)
             self.messages.setCurrentWidget(self.empty if ready and empty else self.welcome)
             return
@@ -1483,9 +1477,15 @@ class Window(QWidget):
         elif t:
             html = context_view(t, selected) if mode == 2 else (overview, timeline)[mode](t)
         else:
-            html = "<p style='color:#687894;line-height:150%'>发送消息后，可在这里查看任务耗时、Token 用量和工具调用。</p>"
+            html = ""
         self.trace.setHtml(html)
         bar.setValue(bar.maximum() if mode == 1 and follow and state == "运行中" else previous)
+
+    def memory_secrets(self):
+        return [
+            *(cfg.get("key") for cfg in self.configs.values()),
+            *self.credentials.secrets.values(),
+        ]
 
     def send(self, *, resume=None):
         query = (
@@ -1522,6 +1522,8 @@ class Window(QWidget):
         session_id = self.session.setdefault("id", ident())
         task_id = ident()
         workspace = self.workspace
+        secrets = self.memory_secrets()
+        memory_index = self.session.get("memory_index")
         previous_summary = self.session.get("summary")
         context, interrupted = session_history(turns, offline)
         turns.append(
@@ -1566,6 +1568,10 @@ class Window(QWidget):
                 context,
                 query,
                 store=store,
+                memory=MemoryStore(self.path.with_name("memory.db"), secrets=secrets)
+                if agent.get("memory_read")
+                else None,
+                memory_index=memory_index,
                 summary=previous_summary,
                 resume=resume,
                 interrupted=interrupted,
@@ -1574,6 +1580,8 @@ class Window(QWidget):
         self.start(job, False)
 
     def start(self, job, probe):
+        if self.memory_worker:
+            self.background_controller.request(RunEvent.PAUSE)
         self.probing = probe
         self.worker = Worker(job, 20 if probe else None)
         self.worker.event.connect(self.receive)
@@ -1607,7 +1615,9 @@ class Window(QWidget):
 
     def receive(self, kind, data):
         t = self.session["turns"][-1]
-        if kind == EventType.SUMMARY:
+        if kind == EventType.MEMORY_INDEX:
+            self.session["memory_index"] = json.loads(data)
+        elif kind == EventType.SUMMARY:
             self.session["summary"] = json.loads(data)
         elif kind == EventType.CHECKPOINT:
             t["checkpoint"] = json.loads(data)
@@ -1662,13 +1672,16 @@ class Window(QWidget):
         self.stop.hide()
         if self.probing:
             self.render()
-            self.model_status.setText(result)
+            self.show_model_status(result)
         else:
             self.clock.stop()
             self.anchor = None
             t = self.session["turns"][-1]
             if status == "ok":
                 t.update(answer=result, status="待接续" if t.get("checkpoint") else "已完成")
+                agent = next((a for a in self.state["agents"] if a["id"] == self.session["agent"]), {})
+                if agent.get("memory_extract"):
+                    mark_turn(t, self.active_model, self.memory_secrets())
                 if t.get("parent"):
                     for old in self.session["turns"]:
                         if old.get("id") == t["parent"]:
@@ -1684,11 +1697,100 @@ class Window(QWidget):
             self.input.setFocus()
         if self.closing:
             self.close()
+        elif self.memory_worker:
+            self.background_controller.request(RunEvent.RESUME)
+        else:
+            self.schedule_memory()
+
+    def restart_memory(self):
+        if self.memory_worker:
+            self.memory_worker.stop_flag.set()
+        else:
+            self.memory_timer.start(0)
+
+    def schedule_memory(self):
+        cfg = self.active_model
+        if self.closing or self.worker or self.memory_worker or not cfg or cfg["code"] == "offline":
+            return
+        endpoint = binding(cfg)
+        agents = {a["id"]: a for a in self.state["agents"] if a.get("memory_extract")}
+        for session in self.state["sessions"]:
+            agent = agents.get(session["agent"])
+            if not agent:
+                continue
+            batch = next_batch(session["turns"], endpoint)
+            if not batch or batch[-1].get("memory_failures", 0) >= 3:
+                continue
+            retry = batch[-1].get("memory_retry", 0) - time.time()
+            if retry > 0:
+                self.memory_timer.start(min(30000, int(retry * 1000) + 1))
+                continue
+            self.launch_memory(session, batch, agent.copy(), cfg.copy())
+            break
+
+    def launch_memory(self, session, batch, agent, cfg):
+        self.memory_batch = batch
+        self.memory_snapshot = None
+        self.background_controller = controller = RunController(timeout=90)
+        last = batch[-1]
+        last["memory_status"] = "处理中"
+        turns = [{k: t[k] for k in ("id", "query", "answer")} for t in batch]
+        store = MemoryStore(self.path.with_name("memory.db"), secrets=self.memory_secrets())
+
+        async def job(bus):
+            return await process_batch(
+                bus, controller, store, session["id"], agent, cfg, turns, worker.stop_flag.is_set
+            )
+
+        self.memory_worker = worker = Worker(job, None)
+        worker.event.connect(self.memory_event)
+        worker.finished.connect(self.memory_finished)
+        worker.start()
+
+    def memory_event(self, kind, data):
+        if kind == EventType.TRACE:
+            self.memory_snapshot = json.loads(data)
+
+    def memory_finished(self):
+        worker = self.memory_worker
+        self.memory_worker = None
+        worker.job = None
+        worker.deleteLater()
+        last = self.memory_batch[-1]
+        if self.memory_snapshot:
+            last.setdefault("memory_traces", []).append(self.memory_snapshot)
+        if worker.outcome[0] == "ok":
+            for t in self.memory_batch:
+                t.pop("memory_pending", None)
+            last["memory_status"] = "已完成"
+            if self.stack.currentIndex() == 4:
+                self.memory_page.load()
+        elif worker.stop_flag.is_set():
+            last["memory_status"] = "已暂停"
+        else:
+            failures = last.get("memory_failures", 0) + 1
+            last["memory_failures"] = failures
+            last["memory_retry"] = time.time() + 5 * failures
+            last["memory_status"] = "待重试" if failures < 3 else "失败"
+            if failures >= 3:
+                for t in self.memory_batch:
+                    t.pop("memory_pending", None)
+        self.memory_batch = []
+        self.save()
+        if self.session:
+            self.show_trace()
+        if self.closing:
+            self.close()
+        else:
+            self.memory_timer.start(0)
 
     def closeEvent(self, e):
-        if self.worker:
+        self.memory_timer.stop()
+        if self.worker or self.memory_worker:
             self.closing = True
             self.cancel()
+            if self.memory_worker:
+                self.memory_worker.stop_flag.set()
             e.ignore()
         else:
             e.accept()

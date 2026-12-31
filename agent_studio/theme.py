@@ -6,6 +6,9 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QListView, QProgressBar
 
 PATHS = {
+    "graph": "M9 3H15V9H9ZM12 9V12M5 15V12H19V15M2 15H8V21H2ZM16 15H22V21H16Z",
+    "search": "M17 10.5A6.5 6.5 0 1 1 4 10.5A6.5 6.5 0 1 1 17 10.5M15 15L21 21",
+    "memory": "M5 20V5Q5 3 7 3H19V21H7Q3 21 5 17H19M9 7H15M9 11H13",
     "chat": "M5 4H19Q21 4 21 6V15Q21 17 19 17H10L4 21V17Q3 17 3 15V6Q3 4 5 4M7 9H17M7 13H13",
     "bot": "M12 3V7M10 3H14M6 7H18Q21 7 21 10V17Q21 20 18 20H6Q3 20 3 17V10Q3 7 6 7M8 12V15M16 12V15",
     "tools": "M3 4H10V11H3ZM14 14H21V21H14ZM3 15H10V21H3ZM17.5 3V10M14 6.5H21",
@@ -183,6 +186,8 @@ QFrame#rail {background:#172039;}
 #caption {color:#a6b3d1;font-size:12px;}
 #title {font-size:23px;font-weight:700;}
 #metric {font-family:"Segoe UI";font-size:18px;font-weight:600;color:#3446bc;}
+#memoryText {font-size:15px; padding:2px 0;}
+#memoryText:focus {background:#f3f5ff;border-radius:4px;}
 #heading {font-size:16px;font-weight:700;}
 #hero {font-size:21px;font-weight:700;}
 #note {color:#64728c;font-size:13px;}

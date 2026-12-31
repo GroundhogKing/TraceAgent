@@ -4,13 +4,16 @@ import json
 import math
 import operator
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 import httpx
 
-from .context import READ_SCHEMA, READER, Context, tokens
+from .context import READ_SCHEMA, READER, Context, dump, tokens
 from .event_bus import EventType, as_bus
 from .mcp_tools import ToolSessions
+from .memory import ERRORS as MEMORY_ERRORS
+from .memory_search import SEARCH, SEARCH_SCHEMA, Retriever, session_digest
 from .models import ChatModel
 from .run_trace import RunTrace, usage_counts
 from .state_machine import RunController
@@ -161,11 +164,16 @@ class Runtime:
         return msg
 
     async def ask(self, model, messages, tools=None, token=None, *, reserve=2):
+        if tools is not None and self.memory and self.searches < 3 and self.remaining > 0:
+            tools = [*tools, SEARCH_SCHEMA]
         if tools is not None and self.ctx.refs:
             tools = [*tools, READ_SCHEMA]
         assembled = await self.ctx.build(messages, tools, reserve)
         try:
-            return await self.request(model, self.label, assembled, tools, token)
+            reply = await self.request(model, self.label, assembled, tools, token)
+            self.ctx.used_memory_ids.update(self.ctx.selected_memory_ids)
+            self.ctx.searched_memory_ids.update(self.ctx.selected_search_ids)
+            return reply
         except httpx.TimeoutException as exc:
             raise TimeoutError from exc
 
@@ -182,63 +190,95 @@ class Runtime:
         self.finish_tool(result)
         return result
 
-    async def loop(self, model, messages, final, *, phase=None, reserve=0, use_tools=True):
-        while True:
-            if self.remaining <= reserve:
-                raise ValueError("模型调用上限不足以完成后续步骤，请提高上限。")
-            await self.step(phase or ("生成回答" if final else "执行计划步骤"))
-            msg = await self.ask(
-                model,
-                messages,
-                self.definitions if use_tools else None,
-                self.token if final else None,
-                reserve=max(2, reserve),
-            )
+    async def search_memory(self, call):
+        self.trace.begin("tool", "搜索全局记忆")
+        result = await self._search_memory(call)
+        self.finish_tool(result)
+        return result
+
+    async def _search_memory(self, call):
+        if not self.memory or self.searches >= 3:
+            return "工具错误：未启用记忆读取或已达到本轮检索上限。"
+        self.searches += 1
+        self.ctx.stats["memory_searches"] = self.searches
+        try:
+            args = json.loads(call["function"]["arguments"])
+            if not isinstance(args, dict) or set(args) != {"query"}:
+                raise ValueError
+            query = args["query"]
+            if not isinstance(query, str) or not query.strip() or len(query) > 512:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            return "工具错误：请提供 1 至 512 字的 query。"
+        try:
+            items = await asyncio.to_thread(self.memory.entries, active=True)
+        except MEMORY_ERRORS:
+            self.ctx.stats["memory_error"] = True
+            return "工具错误：无法读取全局记忆。"
+        retriever = Retriever(self.memory, None, self.controller.checkpoint, self.ctx.stats)
+        hits = await retriever.search(items, query.strip())
+        if not hits:
+            return "未找到相关记忆。"
+        # Providers may reuse a tool call ID across successive model responses.
+        placeholder = f"第 {self.searches} 次记忆检索已完成，结果仅供本轮参考。"
+        self.ctx.memory_results[placeholder] = [(x["content"], x["id"]) for x in hits]
+        return placeholder
+
+    async def execute_tools(self, messages, final):
+        calls = messages[-1]["tool_calls"]
+        if len(calls) > 12:
+            raise ValueError("单轮请求工具过多。")
+        if final:
+            self.bus.publish(EventType.RESET)
+        self.ctx.stats["pending"] = tokens([messages[-1]])
+        for call in calls:
             await self.controller.checkpoint()
-            messages.append(msg)
-            calls = msg.get("tool_calls")
-            if not calls:
-                if not (msg.get("content") or "").strip():
-                    raise ValueError("模型未返回文本，请检查模型或工具支持。")
-                return msg["content"]
-            if not use_tools:
-                raise ValueError("修订阶段不能调用工具。")
-            if self.remaining <= reserve:
-                raise ValueError("模型调用上限不足，未执行本轮工具。")
-            if len(calls) > 12:
-                raise ValueError("单轮请求工具过多。")
-            if final:
-                self.bus.publish(EventType.RESET)
-            self.ctx.stats["pending"] = tokens([msg])
-            for call in calls:
-                await self.controller.checkpoint()
-                fn = call["function"]
-                if fn["name"] == READER and self.ctx.refs:
-                    self.trace.begin("tool", "读取工具结果")
-                    result = await self.ctx.read(fn["arguments"])
-                    self.finish_tool(result)
-                elif fn["name"] in self.external.names:
-                    self.trace.begin("tool", "MCP · " + self.external.label(fn["name"]))
-                    result = await self.external.call(fn["name"], fn["arguments"])
-                    self.finish_tool(result)
-                    self.bus.publish(
-                        EventType.TOOL_COMPLETED,
-                        f"MCP · {self.external.label(fn['name'])}\n{result[:180]}",
-                    )
-                else:
-                    result = self.tool(fn["name"], fn["arguments"])
-                if fn["name"] != READER:
-                    result = await self.ctx.offload(fn["name"], result)
+            fn = call["function"]
+            if fn["name"] == SEARCH:
+                # Only retain a placeholder in the graph and checkpoints. Context fits the
+                # actual hits to each request, without logging memory text or arguments.
+                result = await self.search_memory(call)
+            elif fn["name"] == READER and self.ctx.refs:
+                self.trace.begin("tool", "读取工具结果")
+                result = await self.ctx.read(fn["arguments"])
+                self.finish_tool(result)
+            elif fn["name"] in self.external.names:
+                self.trace.begin("tool", "MCP · " + self.external.label(fn["name"]))
+                result = await self.call_external(fn["name"], fn["arguments"])
+                self.finish_tool(result)
+                self.bus.publish(
+                    EventType.TOOL_COMPLETED,
+                    f"MCP · {self.external.label(fn['name'])}\n{result[:180]}",
+                )
+            else:
+                result = self.tool(fn["name"], fn["arguments"])
+            if fn["name"] != READER:
+                result = await self.ctx.offload(fn["name"], result)
+            if fn["name"] != SEARCH:
                 self.ctx.records.append({"tool": fn["name"], "result": result[:1500]})
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-                self.ctx.stats["pending"] += tokens([messages[-1]])
-                self.trace.publish()
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            self.ctx.stats["pending"] += tokens([messages[-1]])
+            self.trace.publish()
 
     def token(self, text):
         self.bus.publish(EventType.TOKEN, text)
 
-    async def run(self, history, query, *, store=None, summary=None, resume=None, interrupted=()):
+    async def run(
+        self,
+        history,
+        query,
+        *,
+        store=None,
+        summary=None,
+        resume=None,
+        interrupted=(),
+        memory=None,
+        memory_index=None,
+    ):
         self.ctx = Context(self, store, history, query, interrupted)
+        self.memory = memory if self.cfg["code"] != "offline" and self.agent.get("memory_read") else None
+        self.memory_index = memory_index
+        self.searches = 0
         self.summary_ref, self.resume_ref = summary, resume
         self.external.keep_full = store is not None
         turn = {"query": query}
@@ -246,6 +286,13 @@ class Runtime:
             turn["answer"] = await self.controller.run(
                 lambda: self._execute(history, query), self.bus, trace=self.trace
             )
+            if self.ctx.used_memory_ids:
+                try:
+                    self.memory.record_access(
+                        self.ctx.used_memory_ids, searched=self.ctx.searched_memory_ids
+                    )
+                except MEMORY_ERRORS:
+                    self.ctx.stats["memory_error"] = True
             return turn["answer"]
         except Exception as exc:
             turn["error"] = str(exc)
@@ -256,10 +303,47 @@ class Runtime:
                 self.ctx.retained(history, turn)
                 self.trace.publish()
 
+    @asynccontextmanager
+    async def tool_session(self):
+        # Graph nodes run in different tasks. AnyIO requires MCP transports to
+        # enter and exit their cancel scopes in the same task, even on timeout.
+        requests = asyncio.Queue()
+
+        async def serve():
+            async with self.external:
+                while (item := await requests.get()) is not None:
+                    name, arguments, reply = item
+                    result = await self.external.call(name, arguments)
+                    reply.set_result(result)
+
+        owner = asyncio.create_task(serve())
+
+        async def call(name, arguments):
+            reply = asyncio.get_running_loop().create_future()
+            requests.put_nowait((name, arguments, reply))
+            await asyncio.wait((owner, reply), return_when=asyncio.FIRST_COMPLETED)
+            if owner.done():
+                await owner
+                raise RuntimeError("MCP 会话已结束")
+            return reply.result()
+
+        self.call_external = call
+        try:
+            yield
+        except BaseException:
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+            raise
+        else:
+            requests.put_nowait(None)
+            await owner
+        finally:
+            del self.call_external
+
     async def _execute(self, history, query):
         strategy = STRATEGIES.get(self.agent["strategy"])
         if not strategy:
-            raise ValueError("未知执行策略，请重新选择。")
+            raise ValueError("未知工作流范式，请重新选择。")
         self.bus.publish(EventType.LOG, self.agent["strategy"] + " · " + self.cfg["model"])
         if self.cfg["code"] == "offline":
             return await self.offline(history, query, strategy.name)
@@ -268,8 +352,21 @@ class Runtime:
             {"role": "system", "content": self.agent["prompt"]},
             {"role": "user", "content": query},
         ]
-        async with httpx.AsyncClient(timeout=60) as client, self.external:
+        async with httpx.AsyncClient(timeout=60) as client, self.tool_session():
             self.model = ChatModel(self.cfg, client, self.controller.checkpoint)
+            if self.memory:
+                await self.controller.checkpoint()
+                try:
+                    self.ctx.memories = await asyncio.to_thread(
+                        session_digest, self.memory, self.memory_index
+                    )
+                    if self.memory_index is None:
+                        self.bus.publish(
+                            EventType.MEMORY_INDEX, dump([key for _, key in self.ctx.memories])
+                        )
+                except MEMORY_ERRORS:
+                    self.ctx.stats["memory_error"] = True
+                await self.controller.checkpoint()
             try:
                 answer = await strategy.execute(self, self.model, messages)
                 await self.ctx.periodic(query, answer)

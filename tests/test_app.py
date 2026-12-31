@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -15,7 +15,7 @@ from agent_studio.desktop import Window, new_agent
 from agent_studio.event_bus import EventType
 from agent_studio.mcp_tools import alias
 from agent_studio.models import validate
-from agent_studio.runtime import PLAN, REACT, TOOLS, Runtime, calculate, execute
+from agent_studio.runtime import PLAN, REACT, REFLECTION, TOOLS, Runtime, calculate, execute
 
 
 class DemoTests(unittest.TestCase):
@@ -29,6 +29,35 @@ class DemoTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.w = Window(self.root)
         self.addCleanup(self.w.close)
+
+    def test_strategy_preview(self):
+        w = self.w
+        w.navigate(1)
+        w.show()
+        seen = []
+
+        def inspect_dialog():
+            dialog = self.app.activeModalWidget()
+            if dialog:
+                try:
+                    seen.append(dialog.canvas)
+                finally:
+                    QTest.keyClick(dialog, Qt.Key_Escape)
+
+        with patch.object(Runtime, "run") as run:
+            for name, count in [(REACT, 4), (PLAN, 10), (REFLECTION, 6)]:
+                w.strategy.setCurrentText(name)
+                QTimer.singleShot(0, inspect_dialog)
+                QTest.keyClick(w.view_graph, Qt.Key_Space)
+                canvas = seen[-1]
+                self.assertEqual(canvas.strategy, name)
+                self.assertEqual(set(canvas.graph.nodes), set(canvas.positions))
+                self.assertEqual(len(canvas.graph.edges), count)
+                for edge in canvas.graph.edges:
+                    x, y = canvas.positions[edge.source]
+                    a, b = canvas.positions[edge.target]
+                    self.assertTrue(x == a or y == b)
+            run.assert_not_called()
 
     def wait(self):
         end = time.monotonic() + 6
