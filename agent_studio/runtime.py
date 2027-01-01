@@ -6,6 +6,7 @@ import operator
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 
@@ -16,6 +17,8 @@ from .memory import ERRORS as MEMORY_ERRORS
 from .memory_search import SEARCH, SEARCH_SCHEMA, Retriever, session_digest
 from .models import ChatModel
 from .run_trace import RunTrace, usage_counts
+from .skill_runtime import LOAD, TaskSkills
+from .skills import Library
 from .state_machine import RunController
 from .strategies import PLAN, REACT, REFLECTION, STRATEGIES
 
@@ -106,6 +109,7 @@ class Runtime:
         self.bus = as_bus(emit)
         self.trace = RunTrace(self.bus)
         self.allowed = [n for n in agent["tools"] if n in enabled and n in TOOLS]
+        self.skills = TaskSkills(self, {})
         self.remaining = agent["limit"]
         self.external = ToolSessions(
             servers, agent["tools"] if cfg["code"] != "offline" else [], credentials
@@ -163,14 +167,26 @@ class Runtime:
             raise BudgetStop
         return msg
 
-    async def ask(self, model, messages, tools=None, token=None, *, reserve=2):
+    async def ask(self, model, messages, tools=None, token=None, *, reserve=2, planning=False):
         if tools is not None and self.memory and self.searches < 3 and self.remaining > 0:
             tools = [*tools, SEARCH_SCHEMA]
+        mode = "plan" if planning else ""
+        if tools is not None and self.skills.pending and self.remaining > 0:
+            if tools or self.ctx.refs:
+                tools = [*tools, self.skills.schema()]
+                mode = "tool"
+            elif not self.skills.loaded:
+                mode = "text"
         if tools is not None and self.ctx.refs:
             tools = [*tools, READ_SCHEMA]
-        assembled = await self.ctx.build(messages, tools, reserve)
+        assembled = await self.ctx.build(messages, tools, reserve, skill_mode=mode)
         try:
             reply = await self.request(model, self.label, assembled, tools, token)
+            reply.pop("skill_choice", None)
+            if mode == "text" and not reply.get("tool_calls"):
+                chosen = self.skills.text_choice(reply.get("content") or "")
+                if chosen:
+                    reply = {"skill_choice": chosen}
             self.ctx.used_memory_ids.update(self.ctx.selected_memory_ids)
             self.ctx.searched_memory_ids.update(self.ctx.selected_search_ids)
             return reply
@@ -234,7 +250,9 @@ class Runtime:
         for call in calls:
             await self.controller.checkpoint()
             fn = call["function"]
-            if fn["name"] == SEARCH:
+            if fn["name"] == LOAD:
+                result = await self.skills.call(fn.get("arguments"))
+            elif fn["name"] == SEARCH:
                 # Only retain a placeholder in the graph and checkpoints. Context fits the
                 # actual hits to each request, without logging memory text or arguments.
                 result = await self.search_memory(call)
@@ -254,7 +272,7 @@ class Runtime:
                 result = self.tool(fn["name"], fn["arguments"])
             if fn["name"] != READER:
                 result = await self.ctx.offload(fn["name"], result)
-            if fn["name"] != SEARCH:
+            if fn["name"] not in (SEARCH, LOAD):
                 self.ctx.records.append({"tool": fn["name"], "result": result[:1500]})
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
             self.ctx.stats["pending"] += tokens([messages[-1]])
@@ -274,7 +292,10 @@ class Runtime:
         interrupted=(),
         memory=None,
         memory_index=None,
+        skill_root=None,
     ):
+        self.skill_root = skill_root
+        self.skills = TaskSkills(self, {})
         self.ctx = Context(self, store, history, query, interrupted)
         self.memory = memory if self.cfg["code"] != "offline" and self.agent.get("memory_read") else None
         self.memory_index = memory_index
@@ -348,6 +369,11 @@ class Runtime:
         if self.cfg["code"] == "offline":
             return await self.offline(history, query, strategy.name)
         await self.ctx.load(self.summary_ref, self.resume_ref)
+        library = await asyncio.to_thread(
+            Library, self.skill_root or Path(__file__).resolve().parents[1]
+        )
+        self.skills = TaskSkills(self, library.items)
+        query = await self.skills.prepare(query, self.ctx.handoff)
         messages = [
             {"role": "system", "content": self.agent["prompt"]},
             {"role": "user", "content": query},

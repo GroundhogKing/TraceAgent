@@ -89,6 +89,14 @@ class RunGraph:
                 reserve=max(2, keep),
             )
             await runtime.controller.checkpoint()
+            if msg.get("skill_choice"):
+                if runtime.remaining <= keep:
+                    raise ValueError("模型调用上限不足以使用技能。")
+                if final:
+                    runtime.bus.publish(EventType.RESET)
+                for key in msg["skill_choice"]:
+                    await runtime.skills.load(key, "自动")
+                return await infer({**state, "messages": live})
             if msg.get("tool_calls"):
                 if not tools:
                     raise ValueError("修订阶段不能调用工具。")
@@ -120,24 +128,42 @@ class RunGraph:
         messages = state["messages"]
         await runtime.step("制定计划")
         count = min(3, runtime.remaining - 1)
-        instruction = (
-            f"针对以上任务制定 1 至 {count} 个可执行步骤。可用工具：{runtime.allowed}。"
-            '只输出 JSON 字符串数组，如 ["收集数据","核算结果"]。'
-        )
+        instruction = f"针对以上任务制定 1 至 {count} 个可执行步骤。可用工具：{runtime.allowed}。"
+        if runtime.skills.pending:
+            instruction += (
+                '本轮有技能目录，仅输出 JSON 对象 {"skills":[],"steps":["步骤"]}，'
+                "skills 填适用的技能标识，最多 3 个，不需要时留空。"
+            )
+        else:
+            instruction += '只输出 JSON 字符串数组，如 ["收集数据","核算结果"]。'
         response = await runtime.ask(
-            model, messages + [{"role": "user", "content": instruction}], reserve=count + 1
+            model,
+            messages + [{"role": "user", "content": instruction}],
+            reserve=count + 1,
+            planning=True,
         )
         await runtime.controller.checkpoint()
         try:
             steps = json.loads(re.sub(r"^" + r"```(?:json)?\s*|```$", "", response["content"].strip()))
+            chosen = []
+            if runtime.skills.pending and isinstance(steps, dict):
+                chosen, steps = steps.get("skills", []), steps["steps"]
+                if (
+                    not isinstance(chosen, list)
+                    or len(chosen) > 3
+                    or not all(isinstance(k, str) for k in chosen)
+                ):
+                    raise ValueError
             if not (
                 isinstance(steps, list)
                 and 1 <= len(steps) <= count
                 and all(isinstance(x, str) and x.strip() for x in steps)
             ):
                 raise ValueError()
-        except (ValueError, AttributeError, KeyError):
+        except (ValueError, AttributeError, KeyError, TypeError):
             raise ValueError("模型未生成有效计划，请重试或切换到 ReAct。")
+        for key in chosen:
+            await runtime.skills.load(key, "自动")
         runtime.bus.publish(EventType.LOG, "计划\n" + "\n".join(steps))
         runtime.ctx.plan = steps
         return {"steps": steps}

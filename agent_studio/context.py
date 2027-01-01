@@ -208,6 +208,8 @@ class Context:
             "version": 1,
             "strategy": self.rt.agent["strategy"],
             "goal": self.query,
+            "skills": self.rt.skills.loaded.copy(),
+            "manual_skill": self.rt.skills.manual,
             "plan": self.plan,
             "current_step": self.current,
             "records": self.records,
@@ -304,9 +306,12 @@ class Context:
         if completed >= 5:
             await self.slide(self.count - 3, 0)
 
-    async def build(self, messages, tools, reserve):
+    async def build(self, messages, tools, reserve, *, skill_mode=""):
         # Original query and system instructions are pinned. Work on a request copy.
         system, query, *live = messages
+        catalog, instructions = self.rt.skills.blocks(skill_mode)
+        if catalog or instructions:
+            system = {**system, "content": system["content"] + catalog + instructions}
         fixed = tokens(tools or []) + tokens([system, query])
         high, low = self.limit * 0.8, self.limit * 0.6
         hand = []
@@ -440,7 +445,9 @@ class Context:
         history = [m for g in archive[int(bool(self.summary)) :] for m in g]
         work = [m for g in groups for m in g]
         blocks = {
-            "system": [system],
+            "system": [messages[0]],
+            "skill_catalog": catalog,
+            "skills": instructions,
             "tools": tools,
             "summary": summary,
             "history": history,

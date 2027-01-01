@@ -6,6 +6,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QListView, QProgressBar
 
 PATHS = {
+    "skills": "M12 2L15 9L22 12L15 15L12 22L9 15L2 12L9 9ZM19 2V6M17 4H21",
     "graph": "M9 3H15V9H9ZM12 9V12M5 15V12H19V15M2 15H8V21H2ZM16 15H22V21H16Z",
     "search": "M17 10.5A6.5 6.5 0 1 1 4 10.5A6.5 6.5 0 1 1 17 10.5M15 15L21 21",
     "memory": "M5 20V5Q5 3 7 3H19V21H7Q3 21 5 17H19M9 7H15M9 11H13",
@@ -229,6 +230,8 @@ QFrame#composer {padding:0;background:#fafbff;border-color:#d6def1;border-radius
 QFrame#composer[active="true"] {border-color:#7183f1;background:white;}
 QPlainTextEdit#message {background:transparent;border:0;padding:1px;}
 QListWidget,QTextBrowser {background:transparent;border:none;outline:none;}
+QListWidget#skillPicker {background:white;border:1px solid #b6bff2;border-radius:12px;padding:6px;}
+QListWidget::item:selected:focus {background:#e4eaff;color:#3446bc;}
 QListWidget::item {padding:11px 7px;border-radius:8px;margin:2px 0;}
 QListWidget::item:selected {background:#ebefff;color:#394dc9;}
 QListWidget::item:hover:!selected {background:#f3f5fa;}

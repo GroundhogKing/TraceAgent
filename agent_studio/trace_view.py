@@ -78,7 +78,9 @@ def overview(turn):
             active = step
         elif step["status"] not in ("已完成", "已停止"):
             errors.append(step)
-        if kind == "tool":
+        if kind == "skill":
+            section, name = "技能", step["name"]
+        elif kind == "tool":
             name = step["name"]
             section = "本地工具"
             if name.startswith("MCP · ") and " / " in name:
@@ -154,6 +156,8 @@ def timeline(turn):
             "正在暂停": "#a96a0d",
         }.get(status, "#bd425d")
         detail = escape(duration(step.get("duration")))
+        if step["kind"] == "skill":
+            detail += " · v" + escape(step.get("version", ""))
         if step["kind"] == "model":
             detail += f" · {step['total']:,} Token" if "total" in step else " · 用量未知"
         parts.append(
@@ -168,6 +172,8 @@ def timeline(turn):
 BLOCKS = {
     "other": ("其他", "#8996af"),
     "system": ("系统提示", "#6876da"),
+    "skill_catalog": ("技能目录", "#557dd4"),
+    "skills": ("技能指令", "#18928c"),
     "tools": ("工具定义", "#9480cd"),
     "summary": ("历史摘要", "#269785"),
     "memory": ("全局记忆", "#8861c9"),

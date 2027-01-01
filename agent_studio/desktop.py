@@ -42,6 +42,9 @@ from .memory_jobs import binding, mark_turn, next_batch, process_batch
 from .memory_view import MemoryPage
 from .models import PRESETS, ChatModel, profiles, validate
 from .runtime import PLAN, REACT, TOOLS, Runtime, execute
+from .skill_runtime import command
+from .skill_view import SkillPage, SkillPicker
+from .skills import Library
 from .state_machine import RunController, RunEvent, RunState
 from .storage import SessionStore
 from .strategies import STRATEGIES
@@ -517,10 +520,12 @@ class Window(QWidget):
         self.stack = QStackedWidget()
         body.addWidget(self.stack, 1)
         self.nav = []
-        for i, name in enumerate(["对话工作台", "智能体", "工具中心", "模型管理", "记忆管理"]):
+        for i, name in enumerate(
+            ["对话工作台", "智能体", "工具中心", "模型管理", "记忆管理", "技能管理"]
+        ):
             nav = decorate(
                 button("   " + name, lambda _, n=i: self.navigate(n), "nav"),
-                ["chat", "bot", "tools", "models", "memory"][i],
+                ["chat", "bot", "tools", "models", "memory", "skills"][i],
                 "#edf1ff",
                 19,
             )
@@ -532,11 +537,14 @@ class Window(QWidget):
         self.badge = label("", "caption", True)
         side.addWidget(self.badge)
         side.addSpacing(6)
+        self.library = Library(root)
         self.chat_page()
         self.agent_page()
         self.tool_page()
         self.model_page()
         self.memory_page = MemoryPage(self)
+        self.skill_page = SkillPage(self)
+        self.skill_picker = SkillPicker(self)
         self.update_model()
         self.refresh_agents()
         self.refresh_sessions()
@@ -1138,7 +1146,7 @@ class Window(QWidget):
         self.pause.hide()
         self.stop = button("停止", self.cancel, "danger")
         self.stop.hide()
-        self.input.setToolTip("Enter 发送，Shift + Enter 换行")
+        self.input.setToolTip("输入 / 选择技能，Enter 发送，Shift + Enter 换行")
         row(write, None, self.pause, self.stop, self.submit)
         box.addWidget(composer)
         split.addWidget(center)
@@ -1501,6 +1509,14 @@ class Window(QWidget):
             self.navigate(3)
             return
         cfg = self.active_model.copy()
+        if not resume and cfg["code"] != "offline":
+            try:
+                item, task = command(query, self.library.items)
+                if item and not task.strip():
+                    raise ValueError("请在技能名后输入任务。")
+            except ValueError as exc:
+                QMessageBox.warning(self, "无法使用技能", str(exc))
+                return
         if not self.session:
             self.session = {
                 "workspace": self.workspace,
@@ -1568,6 +1584,7 @@ class Window(QWidget):
                 context,
                 query,
                 store=store,
+                skill_root=self.path.parent.parent,
                 memory=MemoryStore(self.path.with_name("memory.db"), secrets=secrets)
                 if agent.get("memory_read")
                 else None,
