@@ -31,10 +31,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .artifact_view import file_card, preview
 from .chat_view import ChatView
+from .code_executor import NAME as PYTHON
+from .code_executor import probe as sandbox_probe
 from .context import session_history
 from .credentials import TYPES, CredentialManager
 from .event_bus import EventBus, EventType
+from .execution_view import Approval, ApprovalDialog, sandbox_card
 from .graph_view import GraphDialog
 from .mcp_tools import alias, discover, validate_server
 from .memory import MemoryStore
@@ -62,6 +66,7 @@ from .trace_view import (
     token_chart,
 )
 from .widgets import button, field, label, panel, row
+from .workspace_files import LABELS as FILE_LABELS
 
 
 def capacity():
@@ -498,6 +503,7 @@ class Window(QWidget):
         self.credentials = CredentialManager(root, self.state, self.save)
         self.configs = profiles(Path(root) / ".env", self.state["profiles"])
         self.worker = self.session = self.memory_worker = None
+        self.sandbox_worker = self.approval_dialog = None
         self.memory_timer = QTimer(self)
         self.memory_timer.setSingleShot(True)
         self.memory_timer.timeout.connect(self.schedule_memory)
@@ -772,6 +778,13 @@ class Window(QWidget):
         box.addWidget(label("授权工具"))
         self.permissions = {k: Switch(v[0]) for k, v in TOOLS.items()}
         row(box, *self.permissions.values(), None)
+        self.permissions[PYTHON] = Switch("Python 沙箱")
+        self.permissions[PYTHON].setToolTip("需要在工具中心启用 Python 沙箱。仅在线任务可用。")
+        row(box, self.permissions[PYTHON], None)
+        for key, title in FILE_LABELS.items():
+            self.permissions[key] = Switch(title)
+            self.permissions[key].setToolTip("作用于当前会话工作区，需要工具中心同时启用。")
+        row(box, *(self.permissions[k] for k in FILE_LABELS), None)
         self.service_grants = {}
         self.external_options = QVBoxLayout()
         box.addLayout(self.external_options)
@@ -895,6 +908,8 @@ class Window(QWidget):
         auth_box.addLayout(self.auth_list)
         self.rebuild_credentials()
         self.tool_checks = {}
+        sandbox_card(self, page)
+        file_card(self, page)
         for k, (title, desc, param, _) in TOOLS.items():
             card, box = panel()
             page.addWidget(card)
@@ -915,6 +930,21 @@ class Window(QWidget):
                 header.addWidget(test)
             box.addWidget(output)
         page.addStretch()
+
+    def test_sandbox(self):
+        self.sandbox_test.setEnabled(False)
+        self.sandbox_status.setText("正在检测…")
+        self.sandbox_worker = Worker(sandbox_probe, 35)
+        self.sandbox_worker.finished.connect(self.sandbox_finished)
+        self.sandbox_worker.start()
+
+    def sandbox_finished(self):
+        self.sandbox_status.setText(self.sandbox_worker.outcome[1])
+        self.sandbox_worker.deleteLater()
+        self.sandbox_worker = None
+        self.sandbox_test.setEnabled(True)
+        if self.closing:
+            self.close()
 
     def edit_credential(self, key, parent=None):
         dlg = CredentialDialog(parent or self, self.credentials, key)
@@ -1128,6 +1158,7 @@ class Window(QWidget):
         self.messages.addWidget(self.empty)
         self.messages.addWidget(self.welcome)
         self.chat = ChatView()
+        self.chat.artifact.connect(self.show_artifact)
         self.messages.addWidget(self.chat)
         self.history_setup = button("配置模型后继续对话", lambda: self.navigate(3), "primary")
         box.addWidget(self.history_setup, 0, Qt.AlignHCenter)
@@ -1223,6 +1254,17 @@ class Window(QWidget):
             self.history.addItem(item)
         self.history.blockSignals(False)
         self.new_chat()
+
+    def show_artifact(self, item):
+        try:
+            root = Path(self.workspace or self.default_workspace)
+            if root != Path(item["root"]):
+                raise ValueError("请先切换回生成文件时的工作区。")
+            preview(self, root, item)
+        except (OSError, KeyError, TypeError, UnicodeError):
+            QMessageBox.warning(self, "文件不可用", "文件不存在或无法读取。")
+        except ValueError as exc:
+            QMessageBox.warning(self, "文件不可用", str(exc))
 
     def pick_workspace(self):
         path = QFileDialog.getExistingDirectory(
@@ -1562,10 +1604,20 @@ class Window(QWidget):
 
         servers = copy.deepcopy(self.state["mcp_servers"])
         controller = self.controller = RunController()
+        approval = self.approval = Approval()
+        execution = self.state.get("execution")
 
         async def job(bus):
             engine = Runtime(
-                agent, cfg, self.state["enabled"], bus, servers, controller, self.credentials
+                agent,
+                cfg,
+                self.state["enabled"],
+                bus,
+                servers,
+                controller,
+                self.credentials,
+                execution=execution,
+                approve=lambda code: approval.request(bus, code),
             )
             if offline:
                 return await engine.run(context, query)
@@ -1632,7 +1684,20 @@ class Window(QWidget):
 
     def receive(self, kind, data):
         t = self.session["turns"][-1]
-        if kind == EventType.MEMORY_INDEX:
+        if kind == EventType.ARTIFACT:
+            item = json.loads(data)
+            item["root"] = str(self.workspace or self.default_workspace)
+            files = t.setdefault("artifacts", [])
+            files[:] = [f for f in files if Path(f["path"]) != Path(item["path"])]
+            files.append(item)
+            self.chat.display(self.session["turns"],keep_position=True)
+        elif kind == EventType.CODE_APPROVAL:
+            pending = self.approval.pending
+            if pending and not self.closing:
+                dialog = self.approval_dialog = ApprovalDialog(self, *pending)
+                dialog.finished.connect(lambda: setattr(self, "approval_dialog", None))
+                dialog.open()
+        elif kind == EventType.MEMORY_INDEX:
             self.session["memory_index"] = json.loads(data)
         elif kind == EventType.SUMMARY:
             self.session["summary"] = json.loads(data)
@@ -1671,6 +1736,8 @@ class Window(QWidget):
             self.worker.stop_flag.set()
 
     def finish(self):
+        if self.approval_dialog:
+            self.approval_dialog.reject()
         status, result = self.worker.outcome
         self.worker.deleteLater()
         self.worker = None
@@ -1803,9 +1870,11 @@ class Window(QWidget):
 
     def closeEvent(self, e):
         self.memory_timer.stop()
-        if self.worker or self.memory_worker:
+        if self.worker or self.memory_worker or self.sandbox_worker:
             self.closing = True
             self.cancel()
+            if self.sandbox_worker:
+                self.sandbox_worker.stop_flag.set()
             if self.memory_worker:
                 self.memory_worker.stop_flag.set()
             e.ignore()

@@ -3,7 +3,6 @@ name: project-planning
 description: 将项目目标拆解为里程碑、工作包、依赖、排期、资源与验收标准，制定可执行的交付计划。
 metadata:
   display_name: 项目规划
-  version: "1.0.0"
 ---
 
 ## 确定边界
@@ -20,3 +19,7 @@ metadata:
 ## 交付
 
 先概括范围与假设，再以表格给出阶段、交付物、依赖、负责人、时间和验收条件。最后列出主要风险和现在即可启动的行动。按项目规模控制细节。
+
+## 按需查阅
+
+需要核算人力、依赖或关键路径时查阅 `references/schedule.md`。涉及上线门槛与回退时查阅 `references/acceptance.md`。需要完整排期表时读取 `assets/plan.md`，按项目规模裁剪。

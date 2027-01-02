@@ -14,10 +14,16 @@ class Skill:
     name: str
     title: str
     description: str
-    version: str
     body: str
     digest: str
     source: str
+
+    def matches_digest(self, digest):
+        if self.digest == digest:
+            return True
+        # Older bundled files ended their header with this line. Only accept an exact match.
+        legacy = self.source.replace("\n---\n", '\n  version: "1.0.0"\n---\n', 1)
+        return hashlib.sha256(legacy.encode()).hexdigest() == digest
 
 
 def parse(source):
@@ -43,20 +49,23 @@ def parse(source):
         raise ValueError("name 请使用小写字母开头的英文标识，仅含小写字母、数字和连接号，最长 64 字符。")
     title = meta.get("display_name", name)
     desc = data.get("description")
-    version = meta.get("version", "1.0.0")
     if not isinstance(title, str) or not re.fullmatch(r"[\w-]{1,64}", title):
         raise ValueError("显示名限 64 个汉字、字母、数字、下划线或连接号。")
     if not isinstance(desc, str) or not 1 <= len(desc.strip()) <= 300:
         raise ValueError("description 需填写 1–300 字的适用场景。")
-    if not isinstance(version, str) or not re.fullmatch(r"[\w.-]{1,24}", version):
-        raise ValueError('版本号请使用字符串，例如 "1.0.0"。')
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    # Omit obsolete front matter in the editor without touching Markdown examples.
+    if "version" in meta or "version" in data:
+        meta.pop("version", None)
+        data.pop("version", None)
+        header = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        source = f"---\n{header}---\n{match[2]}"
     return Skill(
         name,
         title,
         " ".join(desc.split()),
-        version,
         match[2].strip(),
-        hashlib.sha256(source.encode()).hexdigest(),
+        digest,
         source,
     )
 
@@ -115,14 +124,14 @@ class Library:
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
             tmp = Path(f.name)
             try:
-                f.write(source.encode())
+                f.write(item.source.encode())
                 f.close()
                 tmp.replace(path)
             finally:
                 f.close()
                 tmp.unlink(missing_ok=True)
         self.reload()
-        return item
+        return self.items[item.name]
 
     def verify(self, old):
         self.reload()

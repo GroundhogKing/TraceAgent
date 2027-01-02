@@ -1,0 +1,14 @@
+{
+  "memories": [
+    {
+      "type": "preference",
+      "content": "示例用户希望周报按项目分组。",
+      "keywords": [
+        "周报",
+        "项目分组"
+      ],
+      "importance": 0.7,
+      "confidence": 0.9
+    }
+  ]
+}

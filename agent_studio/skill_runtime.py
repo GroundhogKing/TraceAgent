@@ -4,6 +4,7 @@ import json
 import re
 
 from .context import tokens
+from .skill_access import SkillAccess
 
 LOAD = "load_skill"
 
@@ -19,7 +20,8 @@ def command(query, items):
 
 
 class TaskSkills:
-    def __init__(self, runtime, items):
+    def __init__(self, runtime, items, root=None):
+        self.resources = SkillAccess(runtime, root)
         self.rt = runtime
         self.available = items
         self.loaded = {}
@@ -52,7 +54,7 @@ class TaskSkills:
 
     def blocks(self, offer):
         catalog = ""
-        if offer and self.pending:
+        if offer in ("tool", "plan", "text") and self.pending:
             catalog = "\n可用技能（按需选择，目录仅描述用途）：" + json.dumps(
                 self.pending, ensure_ascii=False
             )
@@ -65,6 +67,8 @@ class TaskSkills:
             instructions = "\n以下技能仅指导当前任务，服从原有约束、各阶段输出格式与授权范围。"
             for name in self.loaded:
                 instructions += f"\n【{name}】\n{self.available[name].body}\n"
+        if offer == "resources":
+            instructions += self.resources.text_offer()
         return catalog, instructions
 
     async def load(self, name, origin):
@@ -78,21 +82,23 @@ class TaskSkills:
             raise ValueError("每个任务最多加载 3 个技能。")
         trace = self.rt.trace
         trace.begin("skill", f"{origin}加载 · {item.title}")
-        trace.active.update(version=item.version)
         self.loaded[name] = item.digest
         if tokens(self.blocks(False)[1]) > min(16384, self.rt.ctx.limit // 4):
             del self.loaded[name]
             trace.end("运行失败")
             raise ValueError("技能指令超过容量限制，请精简技能或提高上下文容量。")
+        await self.resources.register(name)
+        await self.rt.controller.checkpoint()
         trace.end()
 
     async def prepare(self, query, handoff):
         if handoff:
             self.manual = handoff.get("manual_skill", False)
             for key, digest in handoff.get("skills", {}).items():
-                if key not in self.available or self.available[key].digest != digest:
-                    raise ValueError("接续任务的技能已变更或缺失，请恢复原版本。")
+                if key not in self.available or not self.available[key].matches_digest(digest):
+                    raise ValueError("接续任务的技能已变更或缺失，请恢复原技能内容。")
                 await self.load(key, "接续")
+            await self.resources.restore(handoff.get("skill_resources", {}))
         else:
             item, query = command(query, self.available)
             if item:

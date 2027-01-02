@@ -209,6 +209,7 @@ class Context:
             "strategy": self.rt.agent["strategy"],
             "goal": self.query,
             "skills": self.rt.skills.loaded.copy(),
+            "skill_resources": self.rt.skills.resources.hashes.copy(),
             "manual_skill": self.rt.skills.manual,
             "plan": self.plan,
             "current_step": self.current,
@@ -312,7 +313,10 @@ class Context:
         catalog, instructions = self.rt.skills.blocks(skill_mode)
         if catalog or instructions:
             system = {**system, "content": system["content"] + catalog + instructions}
-        fixed = tokens(tools or []) + tokens([system, query])
+        references = self.rt.skills.resources.messages("references")
+        assets = self.rt.skills.resources.messages("assets")
+        resources = references + assets
+        fixed = tokens(tools or []) + tokens([system, *resources, query])
         high, low = self.limit * 0.8, self.limit * 0.6
         hand = []
         if self.handoff:
@@ -337,7 +341,7 @@ class Context:
 
         past = recent()
         size = fixed + tokens(past + hand + live)
-        original = [system, *past, *hand, query, *live]
+        original = [system, *resources, *past, *hand, query, *live]
         old_until = self.until
         trimmed = removed = 0
         compressed = False
@@ -393,6 +397,7 @@ class Context:
             self.log("高水位压缩后按优先级缩减活跃上下文，原始会话保留。")
         result = [
             system,
+            *resources,
             *[m for g in archive for m in g],
             *hand,
             query,
@@ -448,6 +453,8 @@ class Context:
             "system": [messages[0]],
             "skill_catalog": catalog,
             "skills": instructions,
+            "references": references,
+            "assets": assets,
             "tools": tools,
             "summary": summary,
             "history": history,

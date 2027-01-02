@@ -6,6 +6,9 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QListView, QProgressBar
 
 PATHS = {
+    "python": "M7 6L1 12L7 18M17 6L23 12L17 18M14 3L10 21",
+    "folder": "M3 6Q3 4 5 4H10L13 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18ZM3 10H21",
+    "document": "M5 3H14L19 8V21H5ZM14 3V8H19M9 12H15M9 16H14",
     "skills": "M12 2L15 9L22 12L15 15L12 22L9 15L2 12L9 9ZM19 2V6M17 4H21",
     "graph": "M9 3H15V9H9ZM12 9V12M5 15V12H19V15M2 15H8V21H2ZM16 15H22V21H16Z",
     "search": "M17 10.5A6.5 6.5 0 1 1 4 10.5A6.5 6.5 0 1 1 17 10.5M15 15L21 21",
@@ -229,6 +232,12 @@ QLineEdit:disabled,QComboBox:disabled,QPlainTextEdit:disabled {background:#f4f6f
 QFrame#composer {padding:0;background:#fafbff;border-color:#d6def1;border-radius:15px;}
 QFrame#composer[active="true"] {border-color:#7183f1;background:white;}
 QPlainTextEdit#message {background:transparent;border:0;padding:1px;}
+QTreeWidget {border:0;background:transparent;outline:0;}
+QTreeWidget::branch,QTreeWidget::branch:selected {border:0;image:none;background:white;}
+QTreeWidget::item {height:36px;border-radius:8px;padding:2px 5px;}
+QTreeWidget::item:hover {background:#f3f5fa;}
+QTreeWidget::item:selected {background:#ebefff;color:#394dc9;}
+QTreeWidget::item:selected:focus {background:#e4eaff;color:#3446bc;}
 QListWidget,QTextBrowser {background:transparent;border:none;outline:none;}
 QListWidget#skillPicker {background:white;border:1px solid #b6bff2;border-radius:12px;padding:6px;}
 QListWidget::item:selected:focus {background:#e4eaff;color:#3446bc;}

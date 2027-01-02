@@ -23,13 +23,22 @@ name: example
 description: 使用示例技能
 metadata:
   display_name: 示例
-  version: "1.2"
 ---
 正文标记
 """
 
 
 class LibraryTests(unittest.TestCase):
+    def test_legacy_metadata(self):
+        import hashlib
+
+        legacy = SOURCE.replace("\n---\n", '\n  version: "1.0.0"\n---\n')
+        item = parse(legacy)
+        self.assertFalse(hasattr(item, "version"))
+        self.assertNotIn("version:", item.source)
+        self.assertTrue(parse(SOURCE).matches_digest(hashlib.sha256(legacy.encode()).hexdigest()))
+        self.assertIn("version: 2", parse(legacy + "version: 2").body)
+
     def test_files(self):
         with TemporaryDirectory() as root:
             lib = Library(root)
@@ -62,6 +71,7 @@ class LibraryTests(unittest.TestCase):
                 w.navigate(5)
                 self.assertFalse(w.skill_page.selected)
                 editor = Editor(w, None)
+                self.assertNotIn("version:", editor.source.toPlainText())
                 editor.source.setPlainText(SOURCE)
                 editor.submit()
                 w.skill_page.reload()
@@ -143,7 +153,11 @@ class SkillRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("正文标记", json.dumps(trace, ensure_ascii=False))
             turn = {"trace": trace, "status": "已完成"}
             self.assertIn("示例", overview(turn))
-            self.assertIn("v1.2", timeline(turn))
+            step = next(s for s in steps if s["kind"] == "skill")
+            self.assertNotIn("version", step)
+            step["version"] = "1.2"
+            self.assertNotIn("v1.2", timeline(turn))
+            self.assertIn("示例", timeline(turn))
 
     async def test_manual_and_resume(self):
         await self.run_case(REACT, ["完成"], "/示例 你好", enabled=[])

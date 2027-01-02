@@ -3,7 +3,6 @@ name: prompt-optimizer
 description: 改写或诊断系统提示词、任务指令和模型输出约束。用户要求执行提示词本身时不使用。
 metadata:
   display_name: 提示词优化
-  version: "1.0.0"
 ---
 
 ## 还原目标
@@ -19,3 +18,7 @@ metadata:
 ## 交付
 
 先给出可直接复制的完整提示词代码块，再简述关键改动和检验方法。若用户只要成稿，省略说明。
+
+## 按需查阅
+
+处理多重约束或模板变量时按需查阅 `references/constraints.md`。需要评估改写效果时查阅 `references/evaluation.md`。新建可复用的任务提示词时可用 `assets/task.md`，保留用户原有变量。

@@ -87,14 +87,17 @@ class RunGraph:
                 runtime.definitions if tools else None,
                 runtime.token if final else None,
                 reserve=max(2, keep),
+                keep=keep,
             )
             await runtime.controller.checkpoint()
-            if msg.get("skill_choice"):
+            if msg.get("skill_choice") or msg.get("resource_choice"):
                 if runtime.remaining <= keep:
                     raise ValueError("模型调用上限不足以使用技能。")
                 if final:
                     runtime.bus.publish(EventType.RESET)
-                for key in msg["skill_choice"]:
+                for skill, path in msg.get("resource_choice", []):
+                    await runtime.skills.resources.read(skill, path)
+                for key in msg.get("skill_choice", []):
                     await runtime.skills.load(key, "自动")
                 return await infer({**state, "messages": live})
             if msg.get("tool_calls"):

@@ -3,7 +3,6 @@ name: memory-consolidation
 description: 从对话或笔记中提取长期记忆候选，归并重复内容、识别纠正和冲突。适用于明确要求整理记忆的任务。
 metadata:
   display_name: 记忆提取与整合
-  version: "1.0.0"
 ---
 
 ## 选择候选
@@ -17,3 +16,7 @@ metadata:
 ## 交付
 
 默认给出精简的候选清单、合并依据及待核实项。正文用独立的自然语言陈述。需要结构化结果时输出 memories 数组，每项仅含 type（preference、fact、episode、experience、rule）、content、keywords（最多 8 个）、importance、confidence（后两者 0 到 1，分别表示长期价值和证据强度）。无合适内容时返回空清单。不得声称已写入、更新或删除全局记忆。
+
+## 按需查阅
+
+类型或评分不明确时查阅 `references/classification.md`。多条说法不一致时查阅 `references/merge.md`。需要机器可读结果时按 `assets/memories.json` 的字段结构输出，替换全部示例，不能把示例当成事实。

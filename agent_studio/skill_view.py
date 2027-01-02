@@ -13,11 +13,11 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
-    QTextBrowser,
     QVBoxLayout,
 )
 
 from .chat_view import insert_answer
+from .resource_view import Preview, ResourceDialog
 from .theme import art, decorate
 from .widgets import button, field, label, panel, row
 
@@ -26,7 +26,6 @@ name: my-skill
 description: 适用场景
 metadata:
   display_name: 新技能
-  version: "1.0.0"
 ---
 
 ## 目标
@@ -64,11 +63,6 @@ class Editor(QDialog):
         self.accept()
 
 
-class Preview(QTextBrowser):
-    def loadResource(self, kind, url):
-        return None
-
-
 class SkillPage:
     def __init__(self, window):
         self.window = window
@@ -100,9 +94,7 @@ class SkillPage:
         right, detail = panel()
         panes.addWidget(right, 1)
         self.title = label("", "heading", True)
-        self.version = label("", "pill")
-        self.version.setFixedHeight(28)
-        row(detail, self.title, None, self.version)
+        detail.addWidget(self.title)
         self.key = label("", wrap=True)
         self.key.setTextInteractionFlags(Qt.TextSelectableByMouse)
         detail.addWidget(self.key)
@@ -112,7 +104,8 @@ class SkillPage:
         detail.addWidget(self.preview, 1)
         self.delete = button("删除", self.remove, "danger")
         self.modify = button("编辑技能", lambda: self.edit(self.selected))
-        row(detail, self.delete, None, self.modify)
+        self.resources = decorate(button(" 技能资源", self.show_resources), "folder")
+        row(detail, self.delete, None, self.resources, self.modify)
         self.search.textChanged.connect(lambda: self.show_items())
         self.listing.currentItemChanged.connect(self.select)
         self.show_items()
@@ -147,19 +140,23 @@ class SkillPage:
     def select(self, current):
         skill = self.selected = self.library.items.get(current.data(Qt.UserRole)) if current else None
         self.preview.clear()
-        for w in (self.modify, self.delete, self.version, self.key):
+        for w in (self.modify, self.delete, self.key, self.resources):
             w.setVisible(bool(skill))
         if not skill:
             self.title.setText("没有匹配的技能" if self.search.text() else "暂无技能")
             return
         self.title.setText(skill.title)
-        self.version.setText("v" + skill.version)
         self.key.setText("/" + skill.name)
         cursor = self.preview.textCursor()
         cursor.insertText(skill.description + "\n")
         cursor.insertBlock()
         insert_answer(cursor, skill.body)
         self.preview.moveCursor(QTextCursor.Start)
+
+    def show_resources(self):
+        dialog = ResourceDialog(self.window, self.library.root, self.selected)
+        dialog.exec()
+        dialog.deleteLater()
 
     def edit(self, old):
         dialog = Editor(self.window, old)
@@ -171,7 +168,11 @@ class SkillPage:
     def remove(self):
         skill = self.selected
         if (
-            QMessageBox.question(self.window, "删除技能", f"确认删除「{skill.title}」的 SKILL.md ？")
+            QMessageBox.question(
+                self.window,
+                "删除技能",
+                f"确认删除「{skill.title}」的 SKILL.md？参考资料与素材将保留在本地。",
+            )
             != QMessageBox.Yes
         ):
             return
